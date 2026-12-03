@@ -12,7 +12,7 @@ import { PRF_INPUT, assistSealingKey, b64, unb64, newMemoKey, unwrapMemoKey, wra
 import { generate, REVISE_LIMIT, REVISE_SYSTEM, todayLine } from "./assist";
 import { openField, sealField, openPhotoImage, openPhotoLocation, sealPhoto, type PhotoSize, openName, openPoint, sealMove, sealName, sealPoint, openCapsule, openTrip, resealTrip, sealOperation, sealSpec, newSeatKeys, newTripKey, seatPublic, signEdge, unwrapSeatSecret, unwrapTripKey, wrapSeatSecret, wrapTripKey, newLinkSecret, openLinkKey, sealLinkKey, type LinkOwner, acceptRekey, reachableSeats, resealAll, signRekey, signSuccession, verifyEdge, verifySuccession, type KeyedSeat } from "./trip-keys";
 import { privateReviseText, takePrivate, privateDiff } from "./private-revise";
-import { expiredIn, listedRow, type Joined } from "./joined";
+import { droppable, expiredIn, listedRow, shared, withPasskey, type Joined } from "./joined";
 import { linkNote, memberTags, revokeConfirm, revokeNote, waitingSeats, type ListedGrant } from "./seat-status";
 import { canInstall } from "./device";
 import { autoDue, footprints, spotsOf, type Point } from "./footprints";
@@ -20,6 +20,8 @@ import type { MapCamera, MapData } from "./map";
 import { itemAt, linkPhotos, photoDays, photoInstant, photoPlace, photosPageShown, photosUploadable, type Shown } from "./moments";
 import { inspectJpeg, readExif, PHOTO_LIMITS } from "./media";
 import { firstPage, story, type StoryEntry } from "./story";
+import { UNKNOWN_PASSKEY_NOTICE, passiveReturn, passiveSupported } from "./passive-return";
+import { FALLBACK_NOTICE, fallbackExtension, fallbackScreen, isFallbackError, isFallbackPage, refusedFallbackUrl } from "./passkey-fallback";
 const e = (s: string) => s.replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 
 // A member's own plan or diary entry, as the host keeps it (src/cloud-host.ts): the title, body and place sealed. Only this seat's
@@ -339,11 +341,43 @@ async function ensureMemoKey(): Promise<CryptoKey | undefined> {
   await api("private", "PATCH", { type: "key", wrapped }); view.privateKey = wrapped; await unlock(prf); return memoKey();
 }
 // Signal API: asks the OS to drop a passkey the host no longer takes (replaced by registerPasskey, or its seat or trip gone: forgetTrip).
-// Browsers without it, or an OS that refuses, leave the old one listed.
+// Browsers without it, or an OS that refuses, leave the old one listed. Asked only for a passkey src/joined.ts droppable() lets go.
 async function forgetPasskeyInOs(credentialId: string) {
   const pkc = PublicKeyCredential as unknown as { signalUnknownCredential?: (o: { rpId: string; credentialId: string }) => Promise<void> };
   if (typeof pkc.signalUnknownCredential !== "function") return;
   try { await pkc.signalUnknownCredential({ rpId: location.hostname, credentialId }); } catch { /* the old passkey just stays listed */ }
+}
+// What a registration hands the host (`body`, sent to POST passkey) and what the browser keeps of the passkey: made new, or the remembered one proved again.
+type Proof = { body: Record<string, string | number>; how: "made" | "kept"; id: string; rawId: ArrayBuffer; prf: ArrayBuffer | undefined; kept: { id: string; publicKey: string; algorithm: number } };
+// The remembered passkey signs this trip's challenge (the host takes its public key only with that). undefined: the OS no longer has it, or the check was cancelled.
+async function proveKept(kept: { id: string; publicKey: string; algorithm: number }): Promise<Proof | undefined> {
+  const { challenge, rpId } = await api("passkey/challenge", "POST", {});
+  let got: PublicKeyCredential | null = null;
+  try { got = await navigator.credentials.get({ publicKey: { challenge: unb64(challenge), rpId, userVerification: "required", allowCredentials: [{ id: unb64(kept.id), type: "public-key" }], extensions: prfAsk } }) as PublicKeyCredential | null; }
+  catch (err) { if ((err as Error).name !== "NotAllowedError") throw err; }
+  if (!got) return;
+  const a = got.response as AuthenticatorAssertionResponse;
+  return { body: { challenge, id: got.id, clientDataJSON: b64(a.clientDataJSON), authenticatorData: b64(a.authenticatorData), signature: b64(a.signature), publicKey: kept.publicKey, algorithm: kept.algorithm }, how: "kept", id: got.id, rawId: got.rawId, prf: prfOf(got), kept };
+}
+// A new passkey. user.name is what the OS shows in its passkey list: one name for every trip, never a trip's title or a person's name.
+async function makePasskey(wantPrf: boolean): Promise<Proof | undefined> {
+  const { challenge, rpId } = await api("passkey/challenge", "POST", {});
+  const credential = await navigator.credentials.create({ publicKey: { challenge: unb64(challenge), rp: { id: rpId, name: "旅のカプセル" }, user: { id: crypto.getRandomValues(new Uint8Array(16)), name: "旅のカプセル", displayName: "旅のカプセル" }, pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -257 }], authenticatorSelection: { residentKey: "required", userVerification: "required" }, attestation: "none", extensions: { prf: {} } } }) as PublicKeyCredential | null;
+  if (!credential) return;
+  const r = credential.response as AuthenticatorAttestationResponse;
+  // Safari 16.0-16.3 and Firefox before 119 have PublicKeyCredential without these, and this app reads the key rather than the attestation.
+  if (typeof r.getPublicKey !== "function" || typeof r.getAuthenticatorData !== "function") throw new Error("このブラウザのパスキーには対応していません。別のブラウザをお試しください");
+  const key = r.getPublicKey();
+  if (!key) throw new Error("この端末のパスキーには対応していません");
+  // The new passkey's PRF output: given at creation by some authenticators, otherwise asked for once more (Chrome gives none at creation).
+  let prf = wantPrf ? prfOf(credential) : undefined;
+  if (wantPrf && !prf) {
+    const again = await api("passkey/challenge", "POST", {});
+    const made = await navigator.credentials.get({ publicKey: { challenge: unb64(again.challenge), rpId: again.rpId, userVerification: "required", allowCredentials: [{ id: credential.rawId, type: "public-key" }], extensions: prfAsk } }) as PublicKeyCredential | null;
+    prf = made ? prfOf(made) : undefined;
+  }
+  const publicKey = b64(key), algorithm = r.getPublicKeyAlgorithm();
+  return { body: { challenge, clientDataJSON: b64(r.clientDataJSON), authenticatorData: b64(r.getAuthenticatorData()), publicKey, algorithm }, how: "made", id: credential.id, rawId: credential.rawId, prf, kept: { id: credential.id, publicKey, algorithm } };
 }
 async function registerPasskey() {
   // Replacing is allowed (a new phone), but the old passkey stops working, so say so before the OS dialog appears. The host takes
@@ -371,39 +405,52 @@ async function registerPasskey() {
     }
   }
   if (seat && view.seatKey) heldSeat = { trip: id!, x25519: view.seatKey.x25519, secret: seat };
-  const { challenge, rpId } = await api("passkey/challenge", "POST", {});
-  // user.name is what the OS shows in its passkey list: the trip, never a person's name.
-  const credential = await navigator.credentials.create({ publicKey: { challenge: unb64(challenge), rp: { id: rpId, name: "旅のカプセル" }, user: { id: crypto.getRandomValues(new Uint8Array(16)), name: view.spec.title, displayName: view.spec.title }, pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -257 }], authenticatorSelection: { residentKey: "required", userVerification: "required" }, attestation: "none", extensions: { prf: {} } } }) as PublicKeyCredential | null;
-  if (!credential) return;
-  const r = credential.response as AuthenticatorAttestationResponse;
-  // Safari 16.0-16.3 and Firefox before 119 have PublicKeyCredential without these, and this app reads the key rather than the attestation.
-  if (typeof r.getPublicKey !== "function" || typeof r.getAuthenticatorData !== "function") throw new Error("このブラウザのパスキーには対応していません。別のブラウザをお試しください");
-  const key = r.getPublicKey();
-  if (!key) throw new Error("この端末のパスキーには対応していません");
-  // The new passkey's PRF output: given at creation by some authenticators, otherwise asked for once more (Chrome gives none at
-  // creation). Nothing has reached the host yet, so a passkey without PRF is refused with the old one still in place.
+  // The passkey this device made for an earlier trip's seat is used again here (one passkey for the trips), unless it is this seat's
+  // own current one. One the OS no longer has, or a refused check, asks before making a new one.
+  // Whenever the remembered one cannot be put on this seat, a new one is made only after asking; saying no ends the registration
+  // as cancelling the OS's check does (callers stop, the page says the operation was stopped).
+  const kept = memberPasskey.get(), unusable = "前の旅行で使ったパスキーは、この旅行の席に使えませんでした。この端末で新しいパスキーを作りますか？";
+  const askNew = (question: string) => { if (!confirm(question)) throw new DOMException("declined", "NotAllowedError"); };
+  let proof: Proof | undefined;
+  if (kept && kept.id !== check?.id) {
+    proof = await proveKept(kept);
+    if (!proof) askNew("前の旅行で使ったパスキーが見つかりませんでした。この端末で新しいパスキーを作りますか？");
+    // The private entries' key needs the passkey's PRF output: a remembered passkey that gives none cannot take this seat.
+    else if (memo && !proof.prf) { proof = undefined; askNew(unusable); }
+    // From here it may sit on this seat too, whatever becomes of the answer: no row calls it made for one seat any more.
+    else remember(list => shared(list, kept.id));
+  }
+  proof ??= await makePasskey(Boolean(memo));
+  if (!proof) return;
+  // Nothing has reached the host yet, so a passkey without PRF is refused with the old one still in place.
   // The trip's seat keys are wrapped with the new passkey's output too when this browser holds them. That is asked after the
   // passkey is on the seat (below), naming the new passkey, where the same ceremony is also the check PATCH keys needs: an output
   // given at creation checks nothing, and the old passkey is still offered to a check that names none.
-  const seats = Boolean(seat);
-  let next = memo && prfOf(credential), privateKey: string | undefined;
-  if (memo && !next) {
-    const again = await api("passkey/challenge", "POST", {});
-    const made = await navigator.credentials.get({ publicKey: { challenge: unb64(again.challenge), rpId: again.rpId, userVerification: "required", allowCredentials: [{ id: credential.rawId, type: "public-key" }], extensions: prfAsk } }) as PublicKeyCredential | null;
-    next = made ? prfOf(made) : undefined;
+  const seats = Boolean(seat); let next: ArrayBuffer | undefined, privateKey: string | undefined;
+  const hand = async (p: Proof) => {
+    next = p.prf; privateKey = undefined;
+    if (memo) { if (!next) throw new Error(noPrf); privateKey = await wrapMemoKey(memo, await wrappingKey(next, id!), id!); }
+    await api("passkey", "POST", { ...p.body, ...(check ? { check } : {}), ...(privateKey ? { privateKey } : {}) });
+  };
+  try {
+    try { await hand(proof); }
+    // The host refuses the remembered passkey with 400 when another seat of this trip holds it (this browser joined again as a
+    // new seat): nothing was written and no challenge used, so a new passkey takes its place, with the same check.
+    catch (err) { if (proof.how !== "kept" || (err as { status?: number }).status !== 400) throw err; askNew(unusable); const made = await makePasskey(Boolean(memo)); if (!made) return; proof = made; await hand(proof); }
   }
-  if (memo) { if (!next) throw new Error(noPrf); privateKey = await wrapMemoKey(memo, await wrappingKey(next, id!), id!); }
-  try { await api("passkey", "POST", { challenge, clientDataJSON: b64(r.clientDataJSON), authenticatorData: b64(r.getAuthenticatorData()), publicKey: b64(key), algorithm: r.getPublicKeyAlgorithm(), ...(check ? { check } : {}), ...(privateKey ? { privateKey } : {}) }); }
   catch (err) { throw check && (err as Error).message === "パスキーで本人確認してください" ? new Error(`${(err as Error).message}。この旅行に登録した今のパスキーを選んでください。今のパスキーを失った場合は、オーナーに失効と再招待を頼んでください。`) : err; }
   // The host took the replacement: tell the OS the old passkey is no longer used, so its list keeps the new one only.
-  if (check) await forgetPasskeyInOs(check.id!);
-  rememberPasskey(id!, credential.id);
+  // The replaced passkey goes from the OS's list when this browser made it for this seat alone (droppable, asked before the row
+  // takes the new one and with the passkey this device remembers from now on).
+  const gone = check && droppable(saved(), id!, check.id!, proof.kept.id);
+  rememberPasskey(id!, proof.id, proof.how); memberPasskey.set(proof.kept);
+  if (gone) await forgetPasskeyInOs(check!.id!);
   if (privateKey && next) { view.privateKey = privateKey; await unlock(next); }
   // The host dropped what the old passkey wrapped; this seat's pair is wrapped again with the new passkey's output.
   // The host dropped what the old passkey wrapped; this seat's pair is wrapped again with the new passkey's output.
   if (view.seatKey) delete view.seatKey.secret;
   let sealFailed = false;
-  if (seats) try { await sealSeatKeys(await prfAssertion(credential.rawId)); } catch { sealFailed = true; }
+  if (seats) try { await sealSeatKeys(await prfAssertion(proof.rawId)); } catch { sealFailed = true; }
   const again = view.passkey; view.passkey = true; if (dialog.open) dialog.close(); render();
   notice(`${again ? "この端末のパスキーに登録し直しました。前に登録したパスキーでは戻れなくなります。" : "パスキーを登録しました。ブラウザのデータを消しても「パスキーで戻る」から同じ席に戻れます。"}${view.role === "owner" ? "招待の発行や削除などの前の本人確認にも使います。" : view.role === "editor" ? "招待の発行・失効の前の本人確認にも使います。" : ""}${sealFailed ? "旅行の鍵をこのパスキーで包めませんでした。鍵はこの端末にだけあります。もう一度登録し直すと包めます。" : ""}`);
 }
@@ -423,19 +470,40 @@ async function stepUp() {
   const r = credential.response as AuthenticatorAssertionResponse;
   try { await api("passkey/verify", "POST", { challenge, id: credential.id, clientDataJSON: b64(r.clientDataJSON), authenticatorData: b64(r.authenticatorData), signature: b64(r.signature) }); }
   catch (err) { throw new Error(`${(err as Error).message}。この旅行に登録したパスキーを選んでください。${lostPasskey}`); }
-  rememberPasskey(id!, credential.id);
+  rememberPasskey(id!, credential.id, "used");
   checkedPrf = prfOf(credential);
 }
+// What this browser says it supports (undefined without the call, or when it fails). The one reading both the passive candidate and
+// the fallback URL extension go by.
+async function clientCapabilities(): Promise<Record<string, boolean> | undefined> {
+  if (!passkeys) return undefined;
+  try { return await (PublicKeyCredential as unknown as { getClientCapabilities?: () => Promise<Record<string, boolean>> }).getClientCapabilities?.(); } catch { return undefined; }
+}
+// The button 「パスキーで戻る」: the modal check, with the extension that lets a phone without this trip's passkey show where to go.
 async function passkeyLogin() {
   const { challenge, rpId } = await api("passkey/challenge", "POST", {});
+  const fallback = fallbackExtension(await clientCapabilities(), location.origin);
+  let credential: PublicKeyCredential | null;
   // No allowCredentials: the passkey is discoverable, so a PC can offer the phone's passkey through the OS's QR code.
-  const credential = await navigator.credentials.get({ publicKey: { challenge: unb64(challenge), rpId, userVerification: "required", extensions: prfAsk } }) as PublicKeyCredential | null;
+  const ask = (extensions: AuthenticationExtensionsClientInputs) => navigator.credentials.get({ publicKey: { challenge: unb64(challenge), rpId, userVerification: "required", extensions } }) as Promise<PublicKeyCredential | null>;
+  try { credential = await ask({ ...prfAsk, ...fallback }); }
+  catch (err) {
+    if (isFallbackError(err)) return notice(FALLBACK_NOTICE);
+    // The browser would not take the URL (a host that is not https): the same check without the extension, so the way back stays.
+    if (!refusedFallbackUrl(err, fallback)) throw err;
+    credential = await ask(prfAsk);
+  }
   if (!credential) return;
+  await returnWithPasskey(credential, challenge);
+}
+// What follows a passkey the host is shown, whether it was chosen on the button's check or in the quiet candidate: the seat's cookie,
+// the page read again, and the keys the same check opens.
+async function returnWithPasskey(credential: PublicKeyCredential, challenge: string) {
   const r = credential.response as AuthenticatorAssertionResponse;
   await api("passkey/session", "POST", { challenge, id: credential.id, clientDataJSON: b64(r.clientDataJSON), authenticatorData: b64(r.authenticatorData), signature: b64(r.signature) });
   joinSecret = ""; history.replaceState(null, "", location.pathname); await reload();
   // After reload: a signed-out row is gone until reload lists it again.
-  rememberPasskey(id!, credential.id);
+  rememberPasskey(id!, credential.id, "used");
   // The same check opens the seat's memo key in this browser; one it cannot open is left for 「パスキーで読む」.
   const prf = prfOf(credential);
   if (prf) {
@@ -447,6 +515,24 @@ async function passkeyLogin() {
 }
 // Cancelling the OS dialog is not an error worth a red banner.
 const passkeyError = (err: unknown) => (err as Error).name === "NotAllowedError" ? notice("パスキーの操作を中止しました。") : notice((err as Error).message, true);
+// The quiet candidate on a page with no seat (401 and join screens): choosing a passkey in it takes the same way back as the button.
+// The browser takes one request at a time, so every press that opens its own check (and a redraw) calls stopPassive first.
+let stopPassiveRun = () => {}, passiveGen = 0;
+const stopPassive = () => { passiveGen++; stopPassiveRun(); stopPassiveRun = () => {}; };
+async function offerPassive() {
+  stopPassive();
+  const gen = passiveGen;
+  if (!passkeys || !passiveSupported(await clientCapabilities()) || gen !== passiveGen) return;
+  stopPassiveRun = passiveReturn({
+    ask: () => api("passkey/challenge", "POST", {}),
+    get: (asked, signal) => navigator.credentials.get({ mediation: "conditional", uiMode: "passive", signal, publicKey: { challenge: unb64(asked.challenge), rpId: asked.rpId, userVerification: "required", extensions: prfAsk } } as CredentialRequestOptions & { uiMode: "passive" }),
+    chosen: async (credential, challenge) => {
+      try { await returnWithPasskey(credential, challenge); }
+      // A passkey this trip has no seat for stays in the OS's list: it may be another trip's seat.
+      catch (err) { if ((err as { status?: number }).status === 401) { notice(UNKNOWN_PASSKEY_NOTICE, true); void offerPassive(); } else passkeyError(err); }
+    },
+  });
+}
 // A creator makes new trips from this page and reads none. Unlike a member's, a creator's passkey is required: the enrollment
 // link does nothing in a browser that cannot make one. The OS lists it as the creator's, next to any trip passkeys.
 async function creatorRegister() {
@@ -467,6 +553,8 @@ async function creatorRegister() {
   history.replaceState(null, "", "/"); await creationHome();
   notice("作成者として登録しました。この端末から新しい旅行を作れます。次からは「作成者としてサインイン」から入れます。");
 }
+// The one passkey this device made for a seat's registration, reused on the next trip's seat (public parts only, not secret: kept like creator-passkey).
+const memberPasskey = { get(): { id: string; publicKey: string; algorithm: number } | undefined { try { const v = JSON.parse(localStorage.getItem("member-passkey") ?? "null"); return v && typeof v.id === "string" && typeof v.publicKey === "string" && Number.isInteger(v.algorithm) ? { id: v.id, publicKey: v.publicKey, algorithm: v.algorithm } : undefined; } catch { return undefined; } }, set(v: { id: string; publicKey: string; algorithm: number }) { try { localStorage.setItem("member-passkey", JSON.stringify(v)); } catch { /* none kept */ } } };
 // The creator's passkey this browser last signed in with. It names no secret; it only narrows a check to that one passkey.
 // It is let go before the cookie changes and written after, so a write that fails leaves none (the next check asks to press
 // again), never another creator's.
@@ -558,11 +646,11 @@ function joined(): Joined[] { const gone = expiredIn(saved(), Date.now()); retur
 // The rows past their deletion stay until the top page forgets them with their keys (forgetTrip): dropped here, their keys would stay.
 function remember(update: (list: Joined[]) => Joined[]) { try { localStorage.setItem("capsules", JSON.stringify(update(saved()).slice(-30))); } catch { /* private browsing: bookmark is the only way back */ } }
 // The passkey this browser last used on a trip's seat, kept on its row so forgetTrip can drop it from the OS's list. Called only after the host took the passkey's check.
-function rememberPasskey(trip: string, credentialId: string) { remember(list => list.map(t => t.id === trip ? { ...t, passkey: credentialId } : t)); }
+function rememberPasskey(trip: string, credentialId: string, how: "made" | "kept" | "used") { remember(list => withPasskey(list, trip, credentialId, how)); }
 // What this browser put here for one trip: its memo key and seat keys, the setting to leave footprints, its row in the list, and the seat's passkey in the OS's list.
 async function forgetTrip(trip: string) {
   const passkey = saved().find(t => t.id === trip)?.passkey;
-  if (passkey) await forgetPasskeyInOs(passkey);
+  if (passkey && droppable(saved(), trip, passkey, memberPasskey.get()?.id)) await forgetPasskeyInOs(passkey);
   await keyStore("readwrite", s => s.delete(trip)).catch(() => undefined);
   await keyStore("readwrite", s => s.delete(`seat:${trip}`)).catch(() => undefined);
   try { localStorage.removeItem(`seat-kept:${trip}`); localStorage.removeItem(`auto-footprint:${trip}`); } catch { /* private browsing: nothing was kept */ }
@@ -573,7 +661,7 @@ async function forgetTrip(trip: string) {
 }
 // The title opened is kept as plain text in this browser's storage only, never sent to the host (docs/ephemeral-trip-capsule.md §1.4): this browser
 // already holds the keys that open the trip. A sealed trip not opened here keeps the title last opened, else 「暗号化した旅行」 (listedRow).
-async function reload() { await load(); await takeLink(); if (id) remember(list => [...list.filter(t => t.id !== id), listedRow(list.find(t => t.id === id), { id, title: view.spec.title, startsOn: isTrip() ? trip().spec.trip.startsOn : "", endsOn: isTrip() ? trip().spec.trip.endsOn : "", purgeAt: view.spec.lifecycle.purgeAt }, !view.sealed || !locked)]); }
+async function reload() { stopPassive(); await load(); await takeLink(); if (id) remember(list => [...list.filter(t => t.id !== id), listedRow(list.find(t => t.id === id), { id, title: view.spec.title, startsOn: isTrip() ? trip().spec.trip.startsOn : "", endsOn: isTrip() ? trip().spec.trip.endsOn : "", purgeAt: view.spec.lifecycle.purgeAt }, !view.sealed || !locked)]); }
 // The page a trip opens on is chosen once, on the first load: a press of a tab, a reload or the 20-second refresh keeps the one shown.
 async function load() {
   loads++;
@@ -1525,7 +1613,7 @@ document.addEventListener("click", async event => {
     }
     if (action === "save") saveModal();
     if (action === "copy") { const field = document.querySelector<HTMLInputElement>("#issued-link")!; try { await navigator.clipboard.writeText(field.value); notice("リンクをコピーしました。"); } catch { field.select(); notice("リンクを選択しました。コピーして保存してください。"); } }
-    if (action === "join") { const joined = await api("sessions", "POST", { secret: joinSecret }); remember(list => list.map(t => t.id === id ? { ...t, passkey: undefined } : t));  /* a new seat does not carry the previous seat's passkey to forget later; the row (its title, the listing of a pending join) stays */ joinSecret = ""; history.replaceState(null, "", location.pathname); if (joined.pending) return pendingScreen(joined.code); await reload(); modal("この端末を登録しました", `<p>次からは <strong>${e(location.host)}</strong> を開くと「この端末で参加中の旅行」から入れます。このページをブックマークするか、ホーム画面に追加しておくと確実です。</p>${installable() ? `<div class="admin-actions">${installButton()}</div>` : ""}<p class="muted">受け取った招待リンクも、このブラウザでなら開き直せます。ブラウザのデータ（Cookie）を消すと登録が消え、${passkeys ? "パスキーを登録していなければ" : ""}オーナーからの再招待が必要になります。</p>${passkeys ? `<div class="admin-actions">${button("Face ID / 指紋で戻れるようにする（任意）", "passkey-register", "secondary")}</div><p class="muted">Cookie を消したときに同じ席に戻れます。${view.role === "owner" ? "オーナーは、招待の発行や削除などの前の本人確認にも使います。" : view.role === "editor" ? "編集者は、招待の発行・失効の前の本人確認にも使います。" : ""}閲覧の盗み見を防ぐものではありません。</p>` : ""}`); }
+    if (action === "join") { stopPassive(); const joined = await api("sessions", "POST", { secret: joinSecret }); remember(list => list.map(t => t.id === id ? { ...t, passkey: undefined } : t));  /* a new seat does not carry the previous seat's passkey to forget later; the row (its title, the listing of a pending join) stays */ joinSecret = ""; history.replaceState(null, "", location.pathname); if (joined.pending) return pendingScreen(joined.code); await reload(); modal("この端末を登録しました", `<p>次からは <strong>${e(location.host)}</strong> を開くと「この端末で参加中の旅行」から入れます。このページをブックマークするか、ホーム画面に追加しておくと確実です。</p>${installable() ? `<div class="admin-actions">${installButton()}</div>` : ""}<p class="muted">受け取った招待リンクも、このブラウザでなら開き直せます。ブラウザのデータ（Cookie）を消すと登録が消え、${passkeys ? "パスキーを登録していなければ" : ""}オーナーからの再招待が必要になります。</p>${passkeys ? `<div class="admin-actions">${button("Face ID / 指紋で戻れるようにする（任意）", "passkey-register", "secondary")}</div><p class="muted">Cookie を消したときに同じ席に戻れます。${view.role === "owner" ? "オーナーは、招待の発行や削除などの前の本人確認にも使います。" : view.role === "editor" ? "編集者は、招待の発行・失効の前の本人確認にも使います。" : ""}閲覧の盗み見を防ぐものではありません。</p>` : ""}`); }
     if (action === "copy-recipe") {
       const kind = document.querySelector<HTMLSelectElement>("[data-recipe-kind]")?.value ?? "trip";
       const { text } = await api(`/v1/recipe?kind=${encodeURIComponent(kind)}`) as { text: string };
@@ -1602,7 +1690,7 @@ document.addEventListener("click", async event => {
     if (action === "revise-key-delete" && confirm("登録した API キーを削除しますか？もう一度登録すれば、また使えます。")) { await api("key", "DELETE", {}); await reload(); redrawHostRevise(); notice("API キーを削除しました。"); }
     if (action === "assist-key-delete" && confirm("登録した API キーを削除しますか？もう一度登録すれば、また使えます。")) { await api("/v1/account/key", "DELETE"); await creationHome(); notice("API キーを削除しました。"); }
     if (action === "passkey-register") try { await registerPasskey(); } catch (err) { passkeyError(err); }
-    if (action === "passkey-login") try { await passkeyLogin(); } catch (err) { passkeyError(err); }
+    if (action === "passkey-login") { stopPassive(); try { await passkeyLogin(); } catch (err) { passkeyError(err); } if (!view) void offerPassive(); }
     if (action === "restore-key") try { await restoreKeyWithPasskey(); } catch (err) { passkeyError(err); }
     if (action === "creator-register") try { await creatorRegister(); } catch (err) { passkeyError(err); }
     // One message for every failure, as the host gives: a trip's passkey picked by mistake reads the same as an unknown one.
@@ -1998,6 +2086,8 @@ function joinScreen() {
   app.innerHTML = `<main class="empty"><h1>旅のしおりに参加する</h1><p>このブラウザをメンバーとして登録します。登録すると、このブラウザに鍵（Cookie）が保存され、次からはこのブラウザで開けます。鍵が他人に渡るとその人も開けるので、共用の端末では登録しないでください。名前やパスワードの入力はありません。</p>${inApp ? '<p class="warning">アプリ内ブラウザで開いています。ここで登録すると、SafariやChromeからは開けません。メニューの「ブラウザで開く」から開き直すことをおすすめします。</p>' : ""}${button(inApp ? "このまま登録する" : "この端末で参加する", "join", "primary")}<p class="muted">リンクは定員に達すると使えなくなります。他の人へ転送しないでください。</p>${returnByPasskey}</main>`;
 }
 async function boot() {
+  // The page a phone without this trip's passkey is sent to (passkey-fallback.ts): fixed words, and no call to the host.
+  if (!id && isFallbackPage(location)) { app.innerHTML = fallbackScreen(); return; }
   const secret = id ? new URLSearchParams(location.hash.slice(1)).get("k") ?? "" : "";
   keepLink();
   try {
@@ -2014,9 +2104,11 @@ async function boot() {
     // unused for 30 days keeps them for the passkey.
     const { status, gone } = err as { status?: number; gone?: boolean };
     if (id && ([404, 410].includes(status ?? 0) || status === 401 && gone)) await forgetTrip(id);
-    if (secret && status === 401) { joinSecret = secret; return joinScreen(); }
+    if (secret && status === 401) { joinSecret = secret; joinScreen(); return void offerPassive(); }
     if (id && status === 401) remember(list => list.filter(t => t.id !== id));
-    app.innerHTML = `<main class="empty"><h1>しおりを開けませんでした。</h1><p>${e((err as Error).message)}</p>${id && (err as { status?: number }).status === 401 ? `<p>30 日使わなかったか、ログアウトしたか、失効しました。${passkeys ? "パスキーを登録していれば「パスキーで戻る」、なければ" : ""}オーナーに新しい招待を頼んでください。</p>${returnByPasskey}` : "<p>共有されたリンクから開き直してください。</p>"}</main>`; }
+    app.innerHTML = `<main class="empty"><h1>しおりを開けませんでした。</h1><p>${e((err as Error).message)}</p>${id && (err as { status?: number }).status === 401 ? `<p>30 日使わなかったか、ログアウトしたか、失効しました。${passkeys ? "パスキーを登録していれば「パスキーで戻る」、なければ" : ""}オーナーに新しい招待を頼んでください。</p>${returnByPasskey}` : "<p>共有されたリンクから開き直してください。</p>"}</main>`;
+    if (id && status === 401) void offerPassive();
+  }
 }
 void boot();
 document.addEventListener("visibilitychange", () => void autoFootprint());

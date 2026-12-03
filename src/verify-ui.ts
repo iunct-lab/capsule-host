@@ -1146,6 +1146,116 @@ async function members() {
   await element.close(); await dispose(editorContext);
   console.log("Members verification passed: 足あと (a participant and the owner press ここにいる and both read the two points, oldest first, the map in a new tab; 開いたときに足あとを残す off by default, on for the participant's phone: one point marked 自動 on opening 1 km from the last, none under 15 minutes and 300 m, one more on showing again once due, none on showing again too soon, without the permission (nothing asked), turned off (even while the position is on its way) or once sharing has ended; a viewer reads them without the button; an editor refused the position, or given one 2 km off, is told why and leaves nothing; 消す on one's own point only, the owner's on every point; an open page redrawn with another's point), 旅の足あと (the points as dots over the host's own map (MapLibre's canvas and the OpenStreetMap credit linking to its copyright page; its script not fetched before the map is shown, and nothing asked of another origin), two and then three, zoomed in and kept so while another member's point comes and goes, fitted again when narrowed, narrowed to one member and to the day, one member's line, a dot of two points pressed on the map, a dot's footprints with the time, the item going on and the map, the note that the lines are not the way taken, nothing off the side at 375px, a trip with no footprint saying how to leave one, and a trip without the map page showing the map on 足あと), the editor's header チャットで直す (scope note, no title diff, apply and undo), no such header entry for a participant, the editor's 共有・管理 (viewer invites only, one issued and revoked, the owner seeing who handed it out) and none for a participant, no shared insertion target, grip, list form or 「直す」「消す」 for a participant.");
 }
+// Notes what each navigator.credentials.get asks for (the mediation and the extension names), and changes nothing.
+const recordGets = `window.gets = []; { const get = navigator.credentials.get.bind(navigator.credentials); navigator.credentials.get = o => { window.gets.push({ mediation: o?.mediation ?? null, extensions: Object.keys(o?.publicKey?.extensions ?? {}) }); return get(o); }; }`;
+// A browser with Passive Mode (#1246), which this Chrome does not have: getClientCapabilities says so, and a conditional get is held
+// like the browser's candidate until the scene picks a passkey (window.pick(credentialId)) or its signal aborts. The pick goes on to the
+// real get as the button's, with that one passkey allowed, so the virtual authenticator answers.
+const passiveStandIn = `window.passive = []; window.waiting = []; window.overlapped = 0; PublicKeyCredential.getClientCapabilities = async () => ({ conditionalPassiveGet: true }); {
+  const get = navigator.credentials.get.bind(navigator.credentials), bytes = s => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
+  navigator.credentials.get = o => {
+    // The browser takes one request at a time: a check asked for while a candidate still shows would be refused by it.
+    if (o?.mediation !== "conditional") { if (window.waiting.some(w => !w.signal.aborted && !w.done)) window.overlapped++; return get(o); }
+    return new Promise((resolve, reject) => {
+      const signal = o.signal, abort = () => reject(new DOMException("aborted", "AbortError")), x = o.publicKey.extensions ?? {};
+      window.passive.push({ mediation: o.mediation, uiMode: o.uiMode, allowCredentials: o.publicKey.allowCredentials ?? null, extensions: Object.keys(x), prf: !!x.prf?.eval?.first, signal });
+      if (signal.aborted) return abort();
+      signal.addEventListener("abort", abort);
+      window.waiting.push({ signal, done: false, run: id => { signal.removeEventListener("abort", abort); const { mediation, uiMode, signal: _signal, ...rest } = o; get({ ...rest, publicKey: { ...o.publicKey, allowCredentials: [{ id: bytes(id), type: "public-key" }] } }).then(resolve, reject); } });
+    });
+  };
+  window.pick = id => { const w = [...window.waiting].reverse().find(w => !w.signal.aborted && !w.done); if (!w) throw new Error("no candidate is showing"); w.done = true; w.run(id); };
+}`;
+// The host allows 15 sign-in calls (challenge, session) a minute from one address, by the host clock's minute (src/cloud-store.ts rate), and
+// the scenes below make about ten each: the clock goes to the next minute first, so the calls the group made before do not count.
+// #1246: the quiet candidate on a page with no seat. The member (already holding a passkey for its seat, in the authenticator) loses the
+// cookie; the 401 screen offers the candidate; choosing the seat's passkey brings the same seat back; choosing a passkey no seat holds
+// says so, leaves the passkey in the OS's list and offers again; a press of the button or of 「この端末で参加する」 cancels the candidate.
+async function passiveScene(member: NonNullable<typeof owner>, authenticatorId: string, id: string) {
+  await nextMinute();
+  const { identifier } = await member.cdp("Page.addScriptToEvaluateOnNewDocument", { source: passiveStandIn });
+  const credentials = async () => ((await member.cdp("WebAuthn.getCredentials", { authenticatorId })).credentials as Array<{ credentialId: string }>).map(c => c.credentialId);
+  const seatNow = () => member.evaluate(`(async () => { const v = await (await vfetch("/v1/c/${id}")).json(); return [v.self.id, v.self.label, v.role]; })()`) as Promise<unknown[]>;
+  const candidates = () => member.evaluate(`window.passive.length`) as Promise<number>;
+  const loggedOut = async (path = "") => { await member.cdp("Network.clearBrowserCookies"); await member.cdp("Page.navigate", { url: `${origin}/c/${id}${path}` }); await member.until(`document.querySelector("main.empty h1") && window.passive.length >= 1`, 15000); };
+  const hex = (c: string) => Buffer.from(c.replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("hex");
+  const seatCredential = (await credentials())[0]!;
+  const before = await seatNow();
+  assert.equal((await credentials()).length, 1, "the member's authenticator holds more than the seat's passkey");
+
+  // (a) 401 screen: one conditional request, passive, no allowCredentials, with the PRF extension; the seat's passkey brings the seat back.
+  await loggedOut();
+  assert.deepEqual(await member.evaluate(`window.passive.map(({ signal, ...p }) => p)`), [{ mediation: "conditional", uiMode: "passive", allowCredentials: null, extensions: ["prf"], prf: true }]);
+  assert.equal(await member.evaluate(`!!document.querySelector('[data-action="passkey-login"]')`), true, "the button went when the candidate came");
+  await member.evaluate(`window.pick(${JSON.stringify(seatCredential)})`); await member.until(`!!document.querySelector(".timeline, .timeline-list")`, 20000);
+  assert.deepEqual(await seatNow(), before, "the candidate brought another seat back");
+  assert.equal(await candidates(), 1, "a candidate was offered again after one was taken");
+
+  // (b) a passkey no seat of this trip holds (same rpId): the notice, the button, a second candidate, and the passkey stays in the list.
+  const { privateKey } = (await import("node:crypto")).generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const stranger = Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("base64");
+  await member.cdp("WebAuthn.addCredential", { authenticatorId, credential: { credentialId: stranger, isResidentCredential: true, rpId: new URL(origin).hostname, privateKey: privateKey.export({ type: "pkcs8", format: "der" }).toString("base64"), userHandle: Buffer.from("stranger").toString("base64"), signCount: 0 } });
+  await loggedOut();
+  await member.evaluate(`window.pick(${JSON.stringify(stranger)})`);
+  await member.until(`${message} === "この旅行に登録したパスキーではありません。この旅行に登録したパスキーを選んでください。" && document.querySelector("#message").className === "message error" && window.passive.length === 2`, 15000);
+  assert.equal(await member.evaluate(`!!document.querySelector('[data-action="passkey-login"]')`), true);
+  assert.equal(await member.evaluate(`document.querySelector("main.empty h1")?.textContent`), "しおりを開けませんでした。");
+  assert.equal((await credentials()).map(hex).includes(hex(stranger)), true, "the passkey no seat holds was removed from the OS's list");
+  await member.cdp("WebAuthn.removeCredential", { authenticatorId, credentialId: stranger });
+
+  // (c) the join screen (an invite link, and no seat): the candidate is cancelled by 「この端末で参加する」.
+  await member.cdp("Network.clearBrowserCookies"); await member.cdp("Page.navigate", { url: "about:blank" }); await member.cdp("Page.navigate", { url: `${origin}/c/${id}#k=not-a-link` });  // a fragment alone would not load the page again
+  await member.until(`!!document.querySelector('[data-action="join"]')`, 15000);
+  await member.until(`window.passive.length >= 1`, 15000);
+  assert.equal(await member.evaluate(`(({ signal, ...p }) => [p.mediation, p.uiMode, p.allowCredentials, signal.aborted])(window.passive.at(-1))`).then(String), "conditional,passive,,false");
+  await member.evaluate(`document.querySelector('[data-action="join"]').click()`);
+  await member.until(`window.passive.at(-1).signal.aborted`);
+  // The press of the button on the 401 screen cancels it too, and the button takes the seat back.
+  await loggedOut(); const shown = await candidates();
+  await member.evaluate(`document.querySelector('[data-action="passkey-login"]').click()`);
+  await member.until(`window.passive.at(-1).signal.aborted`);
+  await member.until(`!!document.querySelector(".timeline, .timeline-list")`, 20000);
+  assert.deepEqual(await seatNow(), before, "the button after a candidate was cancelled brought another seat back");
+  assert.equal(await candidates(), shown, "a candidate was offered over the trip that was drawn");
+  assert.equal(await member.evaluate(`window.overlapped`), 0, "a check was asked for while a candidate was still showing");
+  await member.cdp("Page.removeScriptToEvaluateOnNewDocument", { identifier }); await member.reload();
+}
+// #1275: a PC's 「パスキーで戻る」 asks for the fallback URL extension where the browser says it has it, and tells the member what the
+// phone showed when the PC is refused with the extension's own error; the URL it carries opens a fixed page that asks the host nothing.
+async function fallbackScene(member: NonNullable<typeof owner>, id: string) {
+  const standIn = `PublicKeyCredential.getClientCapabilities = async () => ({ "extension:crossDeviceFallbackUrl": true }); window.fallbackAsked = []; navigator.credentials.get = o => { window.fallbackAsked.push(o.publicKey.extensions?.crossDeviceFallbackUrl ?? null); return Promise.reject(Object.assign(new Error("the phone had no passkey"), { name: "WebAuthnOperationException", operationError: "cross-device-fallback" })); };`;
+  await nextMinute();
+  const { identifier } = await member.cdp("Page.addScriptToEvaluateOnNewDocument", { source: standIn });
+  await member.cdp("Network.clearBrowserCookies"); await member.cdp("Page.navigate", { url: `${origin}/c/${id}` });
+  await member.until(`!!document.querySelector('[data-action="passkey-login"]')`, 15000);
+  await member.evaluate(`document.querySelector('[data-action="passkey-login"]').click()`);
+  await member.until(`window.fallbackAsked.length === 1 && ${message} === "スマホに、この旅行のパスキーがありませんでした。スマホで開いた案内に沿って、届いた招待リンクをスマホで開いてください。"`);
+  assert.equal(await member.evaluate(`document.querySelector("#message").className`), "message", "the PC's notice is red");
+  assert.equal(await member.evaluate(`!!document.querySelector('[data-action="passkey-login"]')`), true, "the button went after the notice");
+  const url = await member.evaluate(`window.fallbackAsked[0]`) as string;
+  assert.equal(url.startsWith(`${origin}/`), true, `the fallback URL is not of this origin: ${url}`);
+  assert.equal(url.includes(id) || url.includes("#"), false, "the fallback URL names the trip or carries a secret");
+  // The page the phone opens: its words, no creator sign-in, and nothing asked of the host.
+  const seen = member.requests().length;
+  await member.cdp("Page.navigate", { url }); await member.until(`document.querySelector("main.empty h1")?.textContent === "この端末には、この旅行のパスキーがありません"`, 15000);
+  await sleep(500);
+  assert.equal(await member.evaluate(`!!document.querySelector('[data-action="creator-login"]')`), false, "the creator's top page is drawn");
+  assert.deepEqual(member.requests().slice(seen).filter(u => new URL(u).pathname.startsWith("/v1/")), [], "the fallback page asked the host");
+  // A browser that takes the extension and refuses this URL (WebKit, for a host that is not https: this local one) is asked again
+  // without it, and the button brings the seat back as before.
+  await member.cdp("Page.removeScriptToEvaluateOnNewDocument", { identifier });
+  const { identifier: refusing } = await member.cdp("Page.addScriptToEvaluateOnNewDocument", { source: `PublicKeyCredential.getClientCapabilities = async () => ({ "extension:crossDeviceFallbackUrl": true }); window.fallbackAsked = []; { const get = navigator.credentials.get.bind(navigator.credentials); navigator.credentials.get = o => { const url = o.publicKey.extensions?.crossDeviceFallbackUrl ?? null; window.fallbackAsked.push(url); return url ? Promise.reject(new DOMException("the URL is not https", "SecurityError")) : get(o); }; }` });
+  await member.cdp("Page.navigate", { url: `${origin}/c/${id}` }); await member.until(`!!document.querySelector('[data-action="passkey-login"]')`, 15000);
+  await member.evaluate(`document.querySelector('[data-action="passkey-login"]').click()`); await member.until(`!!document.querySelector(".timeline, .timeline-list")`, 20000);
+  assert.deepEqual(await member.evaluate(`window.fallbackAsked`), [url, null], "a refused fallback URL was not followed by the same check without the extension");
+  await member.cdp("Page.removeScriptToEvaluateOnNewDocument", { identifier: refusing }); await member.cdp("Network.clearBrowserCookies");
+  // A browser with no getClientCapabilities gets no extension, and the button still brings the seat back.
+  const { identifier: plain } = await member.cdp("Page.addScriptToEvaluateOnNewDocument", { source: `delete PublicKeyCredential.getClientCapabilities; ${recordGets}` });
+  await member.cdp("Page.navigate", { url: `${origin}/c/${id}` }); await member.until(`!!document.querySelector('[data-action="passkey-login"]')`, 15000);
+  await member.evaluate(`document.querySelector('[data-action="passkey-login"]').click()`); await member.until(`!!document.querySelector(".timeline, .timeline-list")`, 20000);
+  assert.deepEqual(await member.evaluate(`window.gets`), [{ mediation: null, extensions: ["prf"] }], "a browser without getClientCapabilities was given an extension");
+  await member.cdp("Page.removeScriptToEvaluateOnNewDocument", { identifier: plain }); await member.reload();
+}
 async function seat() {
   const { owner } = await openTrip();
   const { page: member, context: memberContext } = await joinAs("participant", 390, 844, false);  // its key is handed over below
@@ -1176,10 +1286,21 @@ async function seat() {
   await member.until(`location.pathname === "/" && !!document.querySelector("main .content h1")`);
   assert.equal(await member.evaluate(`sessionStorage.getItem("asked")`), "この端末からログアウトしますか？登録したパスキーで、この旅行の「パスキーで戻る」から戻れます。");
   assert.equal(await member.evaluate(`!!document.querySelector('a[href="/c/${capsuleId}"]')`), false, "the trip is still listed on the top page after signing out");
+  // #1246 (3): this Chrome has no Passive Mode, so the 401 screen asks for no conditional request, and the button's check is the one the
+  // page makes: no extension but the PRF one (a Chrome that does offer the fallback URL extension (#1275) says so, and gets it).
+  const { identifier: recorder } = await member.cdp("Page.addScriptToEvaluateOnNewDocument", { source: recordGets });
   await member.cdp("Page.navigate", { url: `${origin}/c/${capsuleId}` }); await member.until(`document.querySelector("main.empty h1")?.textContent === "しおりを開けませんでした。"`);
   assert.equal(await member.evaluate(`document.querySelector("main.empty").textContent.includes("30 日使わなかったか、ログアウトしたか、失効しました。パスキーを登録していれば「パスキーで戻る」、なければオーナーに新しい招待を頼んでください。")`), true);
+  const caps = await member.evaluate(`(async () => (await PublicKeyCredential.getClientCapabilities?.()) ?? {})()`) as Record<string, boolean>;
+  assert.equal(caps.conditionalPassiveGet === true, false, "this Chrome has Passive Mode: the scenes below that stand one in no longer mean what they say");
+  await sleep(500);
+  assert.equal(await member.evaluate(`window.gets.filter(g => g.mediation === "conditional").length`), 0, "a browser without Passive Mode was asked for a conditional request");
   await member.evaluate(`document.querySelector('[data-action="passkey-login"]').click()`); await member.until(`!!document.querySelector(".timeline, .timeline-list")`);
   assert.equal(await member.evaluate(`(async () => (await vfetch("/v1/c/${capsuleId}")).status)()`), 200);
+  assert.deepEqual(await member.evaluate(`window.gets`), [{ mediation: null, extensions: caps["extension:crossDeviceFallbackUrl"] ? ["prf", "crossDeviceFallbackUrl"] : ["prf"] }], "the button's check without Passive Mode changed");
+  await member.cdp("Page.removeScriptToEvaluateOnNewDocument", { identifier: recorder });
+  await passiveScene(member, memberAuthenticator, capsuleId);
+  await fallbackScene(member, capsuleId);
   // (n) the participant's own plan and diary, sealed in this browser (#343). the personal plan heading asks the seat's passkey
   // (the authenticator answers, with PRF) for a memo key once and saves a plan that goes among the day's items by its time,
   // marked 自分だけ, in the list and on the cards; nothing the page sends holds the words, and a reload reads them again. A diary
@@ -1526,7 +1647,7 @@ async function seat() {
   await owner.evaluate(`document.querySelector('[data-action=tab][data-tab=days]').click()`);
   assert.equal(await owner.evaluate(`document.body.textContent.includes("自分だけの予定の目印")`), false);
   await member.close(); await dispose(memberContext);
-  console.log("Seat verification passed: a participant's page saying 鍵を待っています, then no 鍵を受け取る button and the owner's key-only link opened in it (the key held, the seat signing the owner's keys, no handoff left on the seat), a participant signing out from the footer (the confirm names the way back, the top page no longer lists the trip, the trip says why it cannot be opened) and coming back with 「パスキーで戻る」 (with the storage lost too: the plan, the own entry and a footprint drawn without a reload), a participant's browser that lost its storage taking the key back with 「パスキーで鍵を取り戻す」 (cancelled: the page and the seat's key unchanged; then the plan, the own entry and a footprint drawn without a reload), a participant's own plan among the day's items (marked 自分だけ, no grip) and diary written, changed and removed, revised with a chat (the note that the chat reads the copy, the unreadable count, the diff before anything is sent, one sealed apply changing a plan and a diary entry and adding a plan, a viewer opening it with a first passkey), sealed by the page (a memo key from the passkey's PRF, no words sent, read again after a reload), unreadable ones (key and passkey gone) marked and removable, none of it shown to the owner.");
+  console.log("Seat verification passed: a participant's page saying 鍵を待っています, then no 鍵を受け取る button and the owner's key-only link opened in it (the key held, the seat signing the owner's keys, no handoff left on the seat), a participant signing out from the footer (the confirm names the way back, the top page no longer lists the trip, the trip says why it cannot be opened) and coming back with 「パスキーで戻る」 (with the storage lost too: the plan, the own entry and a footprint drawn without a reload), a participant's browser that lost its storage taking the key back with 「パスキーで鍵を取り戻す」 (cancelled: the page and the seat's key unchanged; then the plan, the own entry and a footprint drawn without a reload), a participant's own plan among the day's items (marked 自分だけ, no grip) and diary written, changed and removed, revised with a chat (the note that the chat reads the copy, the unreadable count, the diff before anything is sent, one sealed apply changing a plan and a diary entry and adding a plan, a viewer opening it with a first passkey), sealed by the page (a memo key from the passkey's PRF, no words sent, read again after a reload), unreadable ones (key and passkey gone) marked and removable, none of it shown to the owner, a Passive Mode stand-in offering the seat's passkey on the 401 screen (the same seat back, a passkey no seat holds named and left in the list with the candidate offered again, the candidate cancelled by 「この端末で参加する」 and by 「パスキーで戻る」, no conditional request in a browser without it), and a fallback URL extension stand-in (the fixed URL of this origin asked, the PC's notice and button on the extension's refusal, the page that URL opens asking the host nothing, no extension without getClientCapabilities).");
 }
 // #1074: an invite link opened in a new browser reads the sealed trip at once, and `t` goes nowhere. A seat with no key and a seat
 // that lost its storage read it by opening a link, with no new seat. A seat that took the key by a link takes the next key too.
@@ -1718,6 +1839,8 @@ async function passkey() {
       await guest.until(`(${message} ?? "").startsWith("パスキーを登録しました")`, 20000);
       const guestCredentials = async () => (await guest.cdp("WebAuthn.getCredentials", { authenticatorId: guestAuthenticator })).credentials.length as number;
       assert.equal(await guestCredentials(), 1, "the participant's passkey was not made");
+      // The passkey this device remembers for its next seat is not told to the OS (the scene (l) below), so a device that has forgotten it is the one that drops it.
+      await guest.evaluate(`localStorage.removeItem("member-passkey")`);
       const guestSeat = await guest.evaluate(`(async () => (await (await vfetch("/v1/c/${capsuleId}")).json()).self.id)()`) as string;
       assert.equal((await fromPage("revoke", { member: guestSeat, confirm: true })).status, 200);
       await guest.cdp("Page.navigate", { url: `${origin}/c/${capsuleId}` }); await guest.until(`document.querySelector("main.empty h1")?.textContent === "しおりを開けませんでした。"`, 20000);
@@ -1745,12 +1868,124 @@ async function passkey() {
       assert.equal(await guestCredentials(), 1, "the first seat's passkey was dropped from the OS's list when another seat was revoked");
     } finally { await guest.close(); await dispose(guestContext); }
   }
-  // The owner's passkey is forgotten with the trip it removes, on a page that has the Signal API (the one reloaded: (j) deleted it).
-  await owner.reload(); await owner.until(`!!document.querySelector('[data-action="manage"]')`, 20000);
-  await closeTrip(true);
-  for (let i = 0; i < 40 && (await owner.cdp("WebAuthn.getCredentials", { authenticatorId })).credentials.length > 0; i++) await sleep(250);
-  assert.equal((await owner.cdp("WebAuthn.getCredentials", { authenticatorId })).credentials.length, 0, "the owner's passkey is still in the OS's list after the trip was removed");
-  console.log("Passkey verification passed: a replacement of the owner's passkey past the check's five minutes (the current passkey checked, a new one made, the replaced one gone from the OS's list so only the new one is left, and a page without the Signal API replacing it as well), a passkey without PRF leaving no wrapped private key on the seat (and no 「パスキーで鍵を取り戻す」 once the storage is lost), the owner coming back with 「パスキーで戻る」 after IndexedDB and the cookie were cleared and holding the key again, the owner's passkey still in the OS's list after signing out, a revoked participant's passkey gone from it once the browser read the seat gone (not the first seat's, when a lapsed cookie joined another seat that was revoked), the trip then removed from the owner's screen and the owner's passkey gone with it.");
+  // (k3) #1242: the same browser, remembering the passkey it made for its first seat, joins as another seat of the same trip and
+  // registers. The host refuses the remembered passkey (another seat of this trip holds it), so the page asks and makes a new one:
+  // the seat is not left without a way to register.
+  await nextMinute();
+  {
+    const { page: guest, context: guestContext } = await joinAs("participant");
+    try {
+      await guest.cdp("WebAuthn.enable"); const { authenticatorId: guestAuthenticator } = await guest.cdp("WebAuthn.addVirtualAuthenticator", { options: { protocol: "ctap2", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, hasPrf: true } });
+      const register = async () => { await guest.evaluate(answerYes); await guest.evaluate(`document.querySelector('footer [data-action="passkey-register"]').click()`); await guest.until(`(${message} ?? "").startsWith("パスキーを登録しました")`, 20000); };
+      await register();
+      await guest.cdp("Network.clearBrowserCookies"); await guest.join(await invite("participant"));
+      await register();
+      assert.deepEqual(await guest.evaluate(`[window.asked, window.made]`), [["前の旅行で使ったパスキーは、この旅行の席に使えませんでした。この端末で新しいパスキーを作りますか？"], 1], "a second seat of the same trip was not asked about, or not given, a new passkey");
+      assert.equal((await guest.cdp("WebAuthn.getCredentials", { authenticatorId: guestAuthenticator })).credentials.length, 2);
+    } finally { await guest.close(); await dispose(guestContext); }
+  }
+  // (l) #1242, #1243: the passkey this device made is used again on the next trip's seat (one passkey in the OS's list for the trips, named
+  // 「旅のカプセル」), a trip's seat or replacement going away leaves it while another trip's row uses it, and one the OS no longer has asks
+  // before a new one is made.
+  await nextMinute();
+  {
+    const credentialsOf = async (p: typeof owner, authenticator: string) => (await p!.cdp("WebAuthn.getCredentials", { authenticatorId: authenticator })).credentials.map((x: { credentialId: string }) => x.credentialId.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")) as string[];  // the page's ids are base64url
+    const publishTrip = async () => { const r = await fetch(origin + "/v1/publish", { method: "POST", headers: { Origin: origin, "Content-Type": "application/json" }, body: JSON.stringify({ ...seed, confirm: true }) }); assert.equal(r.status, 201); return await r.json() as { id: string; url: string }; };
+    const held = `!!document.querySelector('[data-trip-key="held"]')`, remembered = `JSON.parse(localStorage.getItem("member-passkey") ?? "null")?.id`;
+    // The page counts what it makes (window.made, from answerYes) and the user.name it hands the OS; window.confirm answers yes, or no (`yes` false).
+    const arm = async (p: typeof owner, yes = true) => { await p!.evaluate(answerYes); await p!.evaluate(`window.names = []; window.confirm = m => { window.asked.push(m); return ${yes}; }; { const create = navigator.credentials.create.bind(navigator.credentials); navigator.credentials.create = o => { window.names.push(o.publicKey.user.name + "/" + o.publicKey.user.displayName); return create(o); }; }`); };
+    const press = (p: typeof owner) => p!.evaluate(`document.querySelector('[data-action="passkey-register"]').click()`);
+    // A trip purged from the page that holds its cookie (the passkey check first, when the host asks for it).
+    const purgeTrip = async (p: typeof owner, trip: string) => await p!.evaluate(`(async () => {
+      const b64 = b => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, ""), unb64 = s => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
+      const post = (path, body, init = {}) => vfetch("/v1/c/${trip}/" + path, { method: "POST", headers: { "Content-Type": "application/json", ...init }, body: JSON.stringify(body) });
+      const purge = async () => { const v = await (await vfetch("/v1/c/${trip}")).json(); return (await post("purge", { title: ${JSON.stringify(title)} }, { "If-Match": '"' + v.document.revision + '"' })).status; };
+      let status = await purge();
+      if (status === 428) {
+        const { challenge, rpId } = await (await post("passkey/challenge", {})).json();
+        const c = await navigator.credentials.get({ publicKey: { challenge: unb64(challenge), rpId, userVerification: "required" } }), r = c.response;
+        await post("passkey/verify", { challenge, id: c.id, clientDataJSON: b64(r.clientDataJSON), authenticatorData: b64(r.authenticatorData), signature: b64(r.signature) }); status = await purge();
+      }
+      return status;
+    })()`) as number;
+    // Signed out and back with 「パスキーで戻る」, to be sure the passkey opens that trip's seat.
+    const comeBack = async (p: typeof owner, trip: string) => {
+      await p!.cdp("Page.navigate", { url: `${origin}/c/${trip}` }); await p!.until(`!!document.querySelector('footer [data-action="signout"]')`, 20000);
+      await p!.evaluate(`(() => { window.confirm = () => true; document.querySelector('footer [data-action="signout"]').click(); return true; })()`); await p!.until(`location.pathname === "/"`);
+      await p!.cdp("Page.navigate", { url: `${origin}/c/${trip}` }); await p!.until(`!!document.querySelector('[data-action="passkey-login"]')`); await p!.evaluate(`document.querySelector('[data-action="passkey-login"]').click()`); await p!.until(held, 20000);
+    };
+    const goneScreen = `document.querySelector("main.empty h1")?.textContent === "しおりを開けませんでした。"`;
+    const [first] = await credentialsOf(owner, authenticatorId);
+    assert.equal(await owner.evaluate(remembered), first, "the device did not remember the passkey it made for the seat");
+    const rowPasskey = (trip: string) => owner.evaluate(`JSON.parse(localStorage.getItem("capsules") ?? "[]").find(t => t.id === "${trip}")?.passkey`);
+    const remainder: string[] = [];
+    try {
+      // Another trip's seat takes the passkey that is there: nothing is made, the list keeps one, and both trips take the owner back with it.
+      const x = await publishTrip(); remainder.push(x.id);
+      await owner.join(x.url); await owner.until(held); await arm(owner); await press(owner);
+      await owner.until(`(${message} ?? "").startsWith("パスキーを登録しました")`, 20000);
+      assert.deepEqual(await owner.evaluate(`[window.made, window.names, window.asked]`), [0, [], []], "a second trip's seat made another passkey");
+      assert.deepEqual(await credentialsOf(owner, authenticatorId), [first], "the OS's list holds more than the one passkey after two trips");
+      assert.equal(await rowPasskey(x.id), first);
+      await nextMinute(); await comeBack(owner, x.id); await comeBack(owner, capsuleId);
+      // A trip whose seat is gone leaves the passkey the group's trip still uses: the device's own memory of it taken away, so the other row alone holds it.
+      const remembering = await owner.evaluate(`localStorage.getItem("member-passkey")`) as string; await owner.evaluate(`localStorage.removeItem("member-passkey")`);
+      await nextMinute(); await owner.cdp("Page.navigate", { url: `${origin}/c/${x.id}` }); await owner.until(`!!document.querySelector('footer [data-action="signout"]')`, 20000);
+      assert.equal(await purgeTrip(owner, x.id), 200); remainder.splice(remainder.indexOf(x.id), 1);
+      await owner.cdp("Page.navigate", { url: `${origin}/c/${x.id}` }); await owner.until(goneScreen, 20000); await sleep(2000);
+      assert.deepEqual(await credentialsOf(owner, authenticatorId), [first], "a removed trip's seat dropped the passkey that another trip's row still uses");
+      assert.equal(await owner.evaluate(`JSON.parse(localStorage.getItem("capsules") ?? "[]").some(t => t.id === "${x.id}")`), false);
+      await owner.evaluate(`localStorage.setItem("member-passkey", ${JSON.stringify(remembering)})`);
+      // The same when the seat's passkey is replaced: the one made new replaces it on this trip, the old one stays for the group's trip.
+      await nextMinute(); const y = await publishTrip(); remainder.push(y.id);
+      await owner.join(y.url); await owner.until(held); await arm(owner); await press(owner);
+      await owner.until(`(${message} ?? "").startsWith("パスキーを登録しました")`, 20000); assert.equal(await owner.evaluate(`window.made`), 0);
+      await press(owner); await owner.until(`(${message} ?? "").startsWith("この端末のパスキーに登録し直しました")`, 20000);
+      assert.deepEqual(await owner.evaluate(`[window.made, window.names]`), [1, ["旅のカプセル/旅のカプセル"]], "the passkey made for the replacement is not named 旅のカプセル");
+      const both = await credentialsOf(owner, authenticatorId); assert.equal(both.length, 2, "the replaced passkey was dropped though the group's trip uses it"); assert.equal(both.includes(first!), true);
+      const second = both.find(c => c !== first)!; assert.equal(await owner.evaluate(remembered), second);
+      // Nothing remembers the new one and no other trip uses it: it goes with its trip.
+      await owner.evaluate(`localStorage.removeItem("member-passkey")`); await nextMinute();
+      assert.equal(await purgeTrip(owner, y.id), 200); remainder.splice(remainder.indexOf(y.id), 1);
+      await owner.cdp("Page.navigate", { url: `${origin}/c/${y.id}` }); await owner.until(goneScreen, 20000);
+      for (let i = 0; i < 40 && (await credentialsOf(owner, authenticatorId)).length > 1; i++) await sleep(250);
+      assert.deepEqual(await credentialsOf(owner, authenticatorId), [first], "the passkey no trip uses stayed in the OS's list");
+      await owner.evaluate(`localStorage.setItem("member-passkey", ${JSON.stringify(remembering)})`);
+    } finally {
+      for (const trip of remainder) { await owner.cdp("Page.navigate", { url: `${origin}/c/${trip}` }).catch(() => undefined); const done = await purgeTrip(owner, trip).catch(() => 0); if (done !== 200) console.log(`Could not remove the extra test capsule ${trip}: purge it by hand (title "${title}").`); }
+    }
+    // A passkey the OS no longer has (the user deleted it): nothing is put on the new trip's seat until a new one is agreed to. A browser of its own, one authenticator.
+    const lonelyContext = (await send("Target.createBrowserContext")).browserContextId as string, lonely = await page(390, 844, true, lonelyContext), left: string[] = [];
+    try {
+      await lonely.cdp("WebAuthn.enable"); const { authenticatorId: lonelyAuthenticator } = await lonely.cdp("WebAuthn.addVirtualAuthenticator", { options: { protocol: "ctap2", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, hasPrf: true } });
+      const m = await publishTrip(); left.push(m.id); await lonely.join(m.url); await lonely.until(held); await arm(lonely); await press(lonely);
+      await lonely.until(`(${message} ?? "").startsWith("パスキーを登録しました")`, 20000);
+      assert.equal(await purgeTrip(lonely, m.id), 200); left.pop();
+      for (const credentialId of await credentialsOf(lonely, lonelyAuthenticator)) await lonely.cdp("WebAuthn.removeCredential", { authenticatorId: lonelyAuthenticator, credentialId: Buffer.from(credentialId, "base64url").toString("base64") });
+      const n = await publishTrip(); left.push(n.id); await lonely.join(n.url); await lonely.until(held);
+      const asking = "前の旅行で使ったパスキーが見つかりませんでした。この端末で新しいパスキーを作りますか？";
+      await arm(lonely, false); await press(lonely); await lonely.until(`window.asked.length === 1 && ${message} === "パスキーの操作を中止しました。"`, 20000); await sleep(500);
+      // Saying no ends it as cancelling the OS's check does: nothing made, and the page says the operation was stopped (callers stop there).
+      assert.deepEqual(await lonely.evaluate(`[window.asked, window.made, ${message}, document.querySelector("#message").className.includes("error")]`), [[asking], 0, "パスキーの操作を中止しました。", false], "declining the question still made a passkey, or was not told as a stopped operation");
+      assert.deepEqual(await credentialsOf(lonely, lonelyAuthenticator), []);
+      await lonely.evaluate(`window.confirm = m => { window.asked.push(m); return true; }`); await press(lonely); await lonely.until(`(${message} ?? "").startsWith("パスキーを登録しました")`, 20000);
+      assert.deepEqual(await lonely.evaluate(`[window.asked, window.made, window.names]`), [[asking, asking], 1, ["旅のカプセル/旅のカプセル"]]);
+      assert.equal((await credentialsOf(lonely, lonelyAuthenticator)).length, 1);
+      assert.equal(await purgeTrip(lonely, n.id), 200); left.pop();
+    } finally {
+      for (const trip of left) { await lonely.cdp("Page.navigate", { url: `${origin}/c/${trip}` }).catch(() => undefined); const done = await purgeTrip(lonely, trip).catch(() => 0); if (done !== 200) console.log(`Could not remove the extra test capsule ${trip}: purge it by hand (title "${title}").`); }
+      await lonely.close(); await dispose(lonelyContext);
+    }
+  }
+  // The owner's passkey stays in the OS's list when the trip it was made for is removed: (l) put it on other trips' seats, so no row
+  // calls it made for this seat alone, and seats this browser no longer lists may still take it (the rows of (l)'s trips are gone, and
+  // the device remembers it no more). The passkey that does go with its trip is (l)'s second one, made for one seat only. On a page
+  // that has the Signal API (the one reloaded: (j) deleted it).
+  await owner.cdp("Page.navigate", { url: `${origin}/c/${capsuleId}` }); await owner.evaluate(`localStorage.removeItem("member-passkey")`); await owner.until(`!!document.querySelector('[data-action="manage"]')`, 20000);
+  const [shared] = (await owner.cdp("WebAuthn.getCredentials", { authenticatorId })).credentials as Array<{ credentialId: string }>;
+  await closeTrip(true); await sleep(2000);
+  assert.deepEqual(((await owner.cdp("WebAuthn.getCredentials", { authenticatorId })).credentials as Array<{ credentialId: string }>).map(c => c.credentialId), [shared!.credentialId], "a passkey that sat on other trips' seats was dropped from the OS's list with one trip");
+  console.log("Passkey verification passed: a replacement of the owner's passkey past the check's five minutes (the current passkey checked, a new one made, the replaced one gone from the OS's list so only the new one is left, and a page without the Signal API replacing it as well), a passkey without PRF leaving no wrapped private key on the seat (and no 「パスキーで鍵を取り戻す」 once the storage is lost), the owner coming back with 「パスキーで戻る」 after IndexedDB and the cookie were cleared and holding the key again, the owner's passkey still in the OS's list after signing out, a revoked participant's passkey gone from it once the browser read the seat gone (not the first seat's, when a lapsed cookie joined another seat that was revoked), the passkey this device made used again on a second trip's seat instead of a new one (named 「旅のカプセル」, both trips taking the owner back, and it staying in the OS's list when a trip's seat or replacement went away while another trip used it, going only with the last), a new one asked for before it is made when the OS no longer has the remembered one, the trip then removed from the owner's screen and the owner's passkey gone with it.");
 }
 async function sealed() {
   const { owner } = await openTrip();
@@ -2566,6 +2801,8 @@ async function sealed() {
 // The capsule_creator cookie the group's trip owner got from the delegation link is removed from the shared default context at the
 // group's end, so that the next group's pages are answered by the loopback host.
 async function creator() {
+  // A fresh minute of the host's clock, as board(): the group before may have spent this address's logins of the minute.
+  await nextMinute();
   const label = "画面確認の作成者", delegate = `${label} の委任`, pages: Array<NonNullable<typeof owner> & { context: string }> = [];
   // A browser of its own (its cookies and passkeys), with a virtual authenticator, the clipboard allowed and the passkeys it makes counted.
   const browser = async () => {
@@ -2667,7 +2904,9 @@ async function creator() {
 try {
   for (const name of chosen.length ? chosen : Object.keys(groups)) {
     const started = Date.now();
-    try { await groups[name]!(); } finally { await closeTrip(false); await owner?.close(); owner = undefined; }
+    // The owner's page goes with its virtual authenticator, so the passkey this browser remembers (#1238) goes too: the next
+    // group's authenticator never held it, and its first registration would stop to ask about making a new one.
+    try { await groups[name]!(); } finally { await closeTrip(false); try { await owner?.evaluate(`localStorage.removeItem("member-passkey")`); } catch { /* the page is gone */ } await owner?.close(); owner = undefined; }
     console.log(`[${name}] ${Math.round((Date.now() - started) / 1000)} s`);
   }
 } finally {

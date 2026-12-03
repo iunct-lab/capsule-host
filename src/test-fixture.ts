@@ -54,6 +54,10 @@ export function fakeAuthenticator(options: { rsa?: boolean; origin?: string } = 
     register(challenge: string, o: { origin?: string; rpId?: string; flags?: number; type?: string } = {}) {
       return { clientDataJSON: b64(clientData(o.type ?? "webauthn.create", challenge, o.origin ?? origin)), authenticatorData: b64(authData(o.flags ?? 0x45, o.rpId ?? rpId, true)), publicKey: b64(pair.publicKey.export({ format: "der", type: "spki" })), algorithm: options.rsa ? -257 : -7 };
     },
+    // A passkey this browser remembers (id, public key), put on another seat: what a seat's "remembered" registration sends.
+    remembered(challenge: string, o: { origin?: string; rpId?: string; flags?: number; type?: string; key?: KeyObject } = {}) {
+      return { id: b64(credentialId), publicKey: b64(pair.publicKey.export({ format: "der", type: "spki" })), algorithm: options.rsa ? -257 : -7, ...this.assert(challenge, o) };
+    },
     assert(challenge: string, o: { origin?: string; rpId?: string; flags?: number; type?: string; key?: KeyObject } = {}) {
       const data = authData(o.flags ?? 0x05, o.rpId ?? rpId, false), client = clientData(o.type ?? "webauthn.get", challenge, o.origin ?? origin);
       const signature = sign("sha256", Buffer.concat([data, createHash("sha256").update(client).digest()]), o.key ?? pair.privateKey);

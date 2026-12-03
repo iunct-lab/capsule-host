@@ -8,7 +8,7 @@ import { instant as isoTime, localDay, sameTitle, author, pointSchema, cipher, C
 import { Refused, type DomainKit, type Envelope, type Role, type Versioned } from "./kit";
 import { kits as registered, kitOf, judgePasted, DEFAULT_KIND } from "./kits";
 import { deviceLabel, CLAIM_WINDOW } from "./device";
-import { rpIdOf, verifyAssertion, verifyRegistration, type Passkey } from "./webauthn";
+import { rpIdOf, samePasskey, verifyAssertion, verifyPossession, verifyRegistration, type Passkey } from "./webauthn";
 import { PHOTO_LIMITS, SEALED_OVERHEAD, tooLargeText, type PhotoAsset } from "./media";
 import type { MediaStore } from "./media-store";
 
@@ -644,16 +644,17 @@ export class CloudHost {
     // invoke goes through this route too, so it stops the same way.
     const stopName = /^\/v1\/(?:c\/[a-f0-9]{32}\/?)?([^/]*)/.exec(url.pathname)?.[1];
     if (stopName && this.env.CAPSULE_DISABLED_ACTIONS?.split(",").filter(Boolean).includes(stopName)) fail(503, "この操作は一時的に停止しています。時間をおいて再試行してください");
+    // The install manifest of a trip's page (#1195): made from the shape of the id alone, so a request with no cookie learns nothing of
+    // whether the trip exists, and the store is not read. A page of a trip has no name the Host can read, so the manifest names none.
+    // It answers before the count per address, because counting writes the store (#1253).
+    const manifest = /^\/v1\/c\/([a-f0-9]{32})\/manifest\.webmanifest$/.exec(url.pathname)?.[1];
+    if (manifest && ["GET", "HEAD"].includes(req.method)) return new Response(req.method === "HEAD" ? null : JSON.stringify(tripManifest(manifest)), { headers: { "Content-Type": "application/manifest+json", "Cache-Control": "public, max-age=86400" } });
     const ip = req.headers.get("cf-connecting-ip") ?? "unknown";
     // A page of photos reads hundreds of images at once, so these are counted apart, at a higher count, and leave the rest of the
     // API its own.
     const picture = req.method === "GET" && /^\/v1\/c\/[a-f0-9]{32}\/media\/[a-f0-9]{32}\/(thumb|display)$/.test(url.pathname);
     await this.rate(picture ? `ip-media:${ip}` : `ip:${ip}`, picture ? 1200 : 300);
     if (!['GET', 'HEAD'].includes(req.method) && req.headers.get("origin") !== this.env.CAPSULE_ORIGIN) fail(403, "別のサイトからの操作は許可されていません");
-    // The install manifest of a trip's page (#1195): made from the shape of the id alone, so a request with no cookie learns nothing of
-    // whether the trip exists, and the store is not read. A page of a trip has no name the Host can read, so the manifest names none.
-    const manifest = /^\/v1\/c\/([a-f0-9]{32})\/manifest\.webmanifest$/.exec(url.pathname)?.[1];
-    if (manifest && ["GET", "HEAD"].includes(req.method)) return new Response(req.method === "HEAD" ? null : JSON.stringify(tripManifest(manifest)), { headers: { "Content-Type": "application/manifest+json", "Cache-Control": "public, max-age=86400" } });
     const identity = await this.publisherIdentity(req);
     // A creator may make a new trip and nothing more: the cookie is read on these four paths only, and never opens a capsule.
     const registry = (["/v1/account", "/v1/account/key", "/v1/recipe", "/v1/check", "/v1/publish"].includes(url.pathname) || /^\/v1\/assist(\/[a-f0-9]{32})?$/.test(url.pathname)) && req.headers.get("cookie")?.includes("capsule_creator=") ? (await this.registry()).reg : undefined;
@@ -971,22 +972,31 @@ export class CloudHost {
           // in this same request (a check made for another action does not count), so a cookie alone cannot swap in another.
           // It lives on the Session, so revoking the member or the invite removes it.
           const assertion = z.object({ challenge: encoded, id: encoded, clientDataJSON: encoded, authenticatorData: encoded, signature: encoded }).strict();
-          const v = z.object({ challenge: encoded, clientDataJSON: encoded, authenticatorData: encoded, publicKey: encoded, algorithm: z.number().int(), check: assertion.optional(), privateKey: sealed(200).optional() }).strict().parse(input);
+          // Two shapes: a passkey the browser has just made (`navigator.credentials.create`), or one it made earlier and remembers,
+          // sent with its public key and an assertion of this challenge (the same passkey on another trip's seat). Only how `passkey`
+          // is made differs; everything after goes through the same path.
+          const common = { challenge: encoded, check: assertion.optional(), privateKey: sealed(200).optional() };
+          const created = z.object({ ...common, clientDataJSON: encoded, authenticatorData: encoded, publicKey: encoded, algorithm: z.number().int() }).strict();
+          const remembered = z.object({ ...common, id: encoded, clientDataJSON: encoded, authenticatorData: encoded, signature: encoded, publicKey: encoded, algorithm: z.number().int() }).strict();
+          const v = z.union([created, remembered]).parse(input);
           // A seat whose entries are sealed hands in the key rewrapped by the new passkey: replacing without it would leave every
           // entry unreadable, since the old passkey is gone (docs/ephemeral-trip-capsule.md「5.6 自分だけの予定・日記の鍵」).
           if (member.privateKey && !v.privateKey) fail(400, "自分だけのメモの鍵を包み直してください");
           if (!member.privateKey && v.privateKey) fail(400, "自分だけのメモの鍵がありません");
-          let checked: ReturnType<typeof this.passkeyChallengeOf> = undefined;
+          let checked: ReturnType<typeof this.passkeyChallengeOf> = undefined, counter: number | undefined;
           if (member.passkey) {
-            let counter: number | undefined;
             checked = v.check && v.check.challenge !== v.challenge ? this.passkeyChallengeOf(c, id, v.check.challenge) : undefined;
             if (checked && v.check!.id === member.passkey.id) try { counter = verifyAssertion(v.check!, { challenge: v.check!.challenge, origin: this.env.CAPSULE_ORIGIN, rpId: rpIdOf(this.env.CAPSULE_ORIGIN) }, member.passkey); } catch { /* refused below */ }
             if (counter === undefined || !checked) fail(401, "パスキーで本人確認してください");
           }
           const used = this.passkeyChallengeOf(c, id, v.challenge);
           if (!used) fail(401, "もう一度やり直してください");
-          let passkey: Passkey | undefined; try { passkey = verifyRegistration(v, { challenge: v.challenge, origin: this.env.CAPSULE_ORIGIN, rpId: rpIdOf(this.env.CAPSULE_ORIGIN) }, this.clock()); } catch { /* refused below */ }
+          let passkey: Passkey | undefined; try { const here = { challenge: v.challenge, origin: this.env.CAPSULE_ORIGIN, rpId: rpIdOf(this.env.CAPSULE_ORIGIN) }; passkey = "signature" in v ? verifyPossession(v, here, this.clock()) : verifyRegistration(v, here, this.clock()); } catch { /* refused below */ }
           if (!passkey || c.sessions.some(s => s !== member && s.passkey?.id === passkey.id)) fail(400, "パスキーを登録できませんでした");
+          // The seat's own passkey handed in again (the same id and key material, however the key is spelled: samePasskey) keeps the
+          // highest signature counter seen: the one its assertion here carries was checked from zero, and may be older than the
+          // check's or the stored one. Another key under the same id starts from its own counter.
+          if (member.passkey && samePasskey(member.passkey, passkey)) passkey.counter = Math.max(passkey.counter, counter ?? 0, member.passkey.counter);
           // The first passkey of a seat counts as its check: from then on the cookie alone is not enough.
           if (checked) this.record(c, checked); else member.verifiedUntil = this.clock() + PASSKEY_WINDOW;
           this.record(c, used); member.passkey = passkey;

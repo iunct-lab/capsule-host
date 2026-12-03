@@ -194,7 +194,8 @@ try {
   assert.equal((await request(api("/seal"), "POST", await sealMove(tripKey, capsuleId, 1, { spec: before.spec, document: before.document, previous: before0, footprints: before.footprints, grants: named }), owner, before.document.revision)).status, 200);
   const plainRequest = request, base = api(""), under: CapsuleRequest = (path = "", method = "GET", body?, cookie = owner, revision = 1, source = origin) => plainRequest(base + path, method, body, cookie, revision, source);
   const sealedTrip = sealedRequests(under, capsuleId, { trip: tripKey, revisions: 1 });
-  request = (path, method = "GET", body?, cookie = owner, revision = 1, source = origin) => path === base || path.startsWith(base + "/") ? sealedTrip(path.slice(base.length), method, body, cookie, revision, source) : plainRequest(path, method, body, cookie, revision, source);
+  let asParticipant: CapsuleRequest | undefined;  // the participant's own, made below once its seat has opened the key the key-only link carried
+  request = (path, method = "GET", body?, cookie = owner, revision = 1, source = origin) => path === base || path.startsWith(base + "/") ? (asParticipant && cookie === participant ? asParticipant : sealedTrip)(path.slice(base.length), method, body, cookie, revision, source) : plainRequest(path, method, body, cookie, revision, source);
   const receive = async (cookie: string) => { await handKey(under, capsuleId, { cookie: owner, pub: seatPub }, tripKey, cookie, stepUp); return cookie; };
   assert.equal((await (await request(api(""))).json()).sealed.generation, 1);
   const issued = await request(api("/grants"), "POST", invite);
@@ -214,6 +215,32 @@ try {
   // The old screen's confirmation-code "wait" is no longer a request the host takes (400).
   assert.equal((await request(api("/keys"), "PATCH", { type: "wait", commitment: "x" }, participant)).status, 400);
   assert.equal((await (await request(api(""), "GET", undefined, participant)).json()).seatKey, null);
+  // The key handed by a key-only link (docs/ephemeral-trip-capsule.md「5.1 旅行の鍵と受け渡し」), both screens played here with the same functions:
+  // the owner makes the link naming its own keys, the participant's seat takes the wrapped key with the secret after the link's `#`,
+  // and the two sign the other's keys. A seat with no key makes none (403); a browser is not seated by one (409). From the key the participant's seat opened
+  // (gotTrip) on, everything the participant reads or writes is sealed and opened with that key, not the owner's.
+  const ownerId = (await (await request(api(""))).json()).self.id as string, ownerNamed = { seat: ownerId, ...seatPub }, dropSecret = newLinkSecret();
+  const ownerTrip = await unwrapTripKey(keyed.seatKey.wrapped, keyed.seatKey.ephemeral, keyBack.x25519, capsuleId, 1, true);
+  const dropBody = { type: "drop", linkKey: { generation: 1, wrapped: await sealLinkKey(ownerTrip, dropSecret, capsuleId, 1, ownerNamed), owner: ownerNamed } };
+  assert.equal((await request(api("/keys"), "PATCH", dropBody, second)).status, 403);
+  const made = await request(api("/keys"), "PATCH", dropBody); assert.equal(made.status, 200);
+  const dropK = (await made.json()).secret as string;
+  assert.equal((await request(api("/sessions"), "POST", { secret: dropK })).status, 409);
+  const offered = (await (await request(api("/keys"), "PATCH", { type: "link", secret: dropK }, participant)).json()).linkKey;
+  assert.deepEqual(offered.owner, ownerNamed);
+  const pSeat = await newSeatKeys(), pPub = await seatPublic(pSeat), fromLink = await openLinkKey(offered.wrapped, dropSecret, capsuleId, 1, offered.owner);
+  assert.equal((await request(api("/keys"), "PATCH", { type: "seat-link", secret: dropK, ...pPub, ...await wrapTripKey(fromLink, pPub.x25519, capsuleId, 1), generation: 1 }, participant)).status, 200);
+  const memberId = (await (await request(api(""), "GET", undefined, participant)).json()).self.id as string;
+  assert.equal((await request(api("/keys"), "PATCH", { type: "edge", seat: memberId, signature: await signEdge(seatKeys.ed25519.privateKey, { seat: memberId, ...pPub }, capsuleId) })).status, 200);
+  const received = (await (await request(api(""), "GET", undefined, participant)).json()).seatKey;
+  assert.equal(received.x25519, pPub.x25519); assert.equal(received.linked, true);
+  const gotTrip = await unwrapTripKey(received.wrapped, received.ephemeral, pSeat.x25519.privateKey, capsuleId, 1, true);
+  assert.deepEqual(Buffer.from(await crypto.subtle.exportKey("raw", gotTrip)), Buffer.from(await crypto.subtle.exportKey("raw", tripKey)));
+  asParticipant = sealedRequests(under, capsuleId, { trip: gotTrip, revisions: 1 });  // the same one revision the seal took, counted from the trip as published
+  assert.equal((await request(api("/keys"), "PATCH", { type: "edge", seat: ownerId, signature: await signEdge(pSeat.ed25519.privateKey, { seat: ownerId, ...seatPub }, capsuleId) }, participant)).status, 200);
+  assert.equal((await (await request(api(""), "GET", undefined, participant)).json()).seatKey.edges.length, 1);
+  assert.equal((await (await request(api(""))).json()).seatKey.edges.length, 1);
+  assert.equal((await request(api(""))).headers.get("ETag"), '"2"');  // published 1, sealed 2: the link and the edges move no revision
   const grantsText = await (await plainRequest(api("/grants"))).text(), selfSeat = JSON.parse(grantsText).flatMap((g: { members: Array<Record<string, unknown>> }) => g.members).find((m: { self: boolean }) => m.self);
   assert.deepEqual(selfSeat.publicKey, seatPub); assert.ok(!("seatKey" in selfSeat) && !("secret" in selfSeat));
   assert.ok(![tripWrap.wrapped, tripWrap.ephemeral, seatWrap.x25519, seatWrap.ed25519].some(v => grantsText.includes(v)));
@@ -225,8 +252,8 @@ try {
   listed = (await (await request(api("/grants"))).json()).find((x: any) => x.id === g.grantId);
   assert.equal(listed.claimed, 2); assert.equal(listed.members.length, 2);
   assert.equal((await request(api("/document"), "PATCH", { type: "notes", body: "unauthorized" }, participant)).status, 403);
-  // The owner changes a member's role where it sits, with no new invite (its passkey check is the one made for the editor's key just
-  // above): the same cookie lists invites as an editor does, is read-only as a viewer, and is a participant again (the tick below).
+  // The owner changes the role of the seat that took the key by the key-only link above, where it sits, with no new invite (its passkey check is
+  // still the one made for the editor's key: the link and the edges ask for none and do not use it up): the same cookie lists invites as an editor does, is read-only as a viewer, and is a participant again (the tick below).
   // Nobody but the owner changes a role; the history names the member by id and the two roles. No revision moves.
   const participantSeat = (await (await request(api(""), "GET", undefined, participant)).json()).self.id as string, setRole = (role: string, cookie?: string) => request(api("/members"), "PATCH", { id: participantSeat, role, confirm: true }, cookie);
   assert.equal((await setRole("editor", participant)).status, 403); assert.equal((await setRole("viewer", editor)).status, 403);
@@ -238,7 +265,7 @@ try {
   assert.equal((await request(api("/document"), "PATCH", { type: "check", id: "c3", done: true }, participant)).status, 403);
   assert.equal((await setRole("participant")).status, 200);
   assert.deepEqual((await (await request(api("/history"))).json()).slice(0, 3).map((a: any) => [a.event, a.from, a.role, a.member]), [["role", "viewer", "participant", participantSeat], ["role", "editor", "viewer", participantSeat], ["role", "participant", "editor", participantSeat]]);
-  console.log("member role: a participant made an editor, a viewer and a participant again by the owner, on the same cookie; refused to the participant and the editor (403)");
+  console.log("member role: a participant seat that had taken the key by the key-only link made an editor, a viewer and a participant again by the owner, on the same cookie; refused to the participant and the editor (403)");
   // The 準備 list, the 費用メモ and the 候補・相談 posts are changed by the owner and editors only (refused before the post is
   // looked for); a participant may still tick (below).
   for (const op of [{ type: "checklist", checklist: [] }, { type: "budget", budget: [] }, { type: "rewrite", list: "suggestions", id: "x", body: "x" }, { type: "remove", list: "comments", id: "x" }]) assert.equal((await request(api("/document"), "PATCH", op, participant)).status, 403);
@@ -266,30 +293,6 @@ try {
   assert.deepEqual(await Promise.all(kept.map(k => openEntry(opened, k))), [plan, diary]);
   // The host's revision: published 1, sealed 2, ticked 3.
   const ownerView = await request(api("")); assert.equal(ownerView.headers.get("ETag"), '"3"'); const seen = await ownerView.text(); assert.ok(!seen.includes(marker) && !seen.includes(sealed.body));
-  // The key handed by a key-only link (docs/ephemeral-trip-capsule.md「5.1 旅行の鍵と受け渡し」), both screens played here with the same functions:
-  // the owner makes the link naming its own keys, the participant's seat takes the wrapped key with the secret after the link's `#`,
-  // and the two sign the other's keys. A seat with no key makes none (403); a browser is not seated by one (409).
-  const ownerId = (await (await request(api(""))).json()).self.id as string, ownerNamed = { seat: ownerId, ...seatPub }, dropSecret = newLinkSecret();
-  const ownerTrip = await unwrapTripKey(keyed.seatKey.wrapped, keyed.seatKey.ephemeral, keyBack.x25519, capsuleId, 1, true);
-  const dropBody = { type: "drop", linkKey: { generation: 1, wrapped: await sealLinkKey(ownerTrip, dropSecret, capsuleId, 1, ownerNamed), owner: ownerNamed } };
-  assert.equal((await request(api("/keys"), "PATCH", dropBody, second)).status, 403);
-  const made = await request(api("/keys"), "PATCH", dropBody); assert.equal(made.status, 200);
-  const dropK = (await made.json()).secret as string;
-  assert.equal((await request(api("/sessions"), "POST", { secret: dropK })).status, 409);
-  const offered = (await (await request(api("/keys"), "PATCH", { type: "link", secret: dropK }, participant)).json()).linkKey;
-  assert.deepEqual(offered.owner, ownerNamed);
-  const pSeat = await newSeatKeys(), pPub = await seatPublic(pSeat), fromLink = await openLinkKey(offered.wrapped, dropSecret, capsuleId, 1, offered.owner);
-  assert.equal((await request(api("/keys"), "PATCH", { type: "seat-link", secret: dropK, ...pPub, ...await wrapTripKey(fromLink, pPub.x25519, capsuleId, 1), generation: 1 }, participant)).status, 200);
-  const memberId = (await (await request(api(""), "GET", undefined, participant)).json()).self.id as string;
-  assert.equal((await request(api("/keys"), "PATCH", { type: "edge", seat: memberId, signature: await signEdge(seatKeys.ed25519.privateKey, { seat: memberId, ...pPub }, capsuleId) })).status, 200);
-  const received = (await (await request(api(""), "GET", undefined, participant)).json()).seatKey;
-  assert.equal(received.x25519, pPub.x25519); assert.equal(received.linked, true);
-  const gotTrip = await unwrapTripKey(received.wrapped, received.ephemeral, pSeat.x25519.privateKey, capsuleId, 1, true);
-  assert.deepEqual(Buffer.from(await crypto.subtle.exportKey("raw", gotTrip)), Buffer.from(await crypto.subtle.exportKey("raw", tripKey)));
-  assert.equal((await request(api("/keys"), "PATCH", { type: "edge", seat: ownerId, signature: await signEdge(pSeat.ed25519.privateKey, { seat: ownerId, ...seatPub }, capsuleId) }, participant)).status, 200);
-  assert.equal((await (await request(api(""), "GET", undefined, participant)).json()).seatKey.edges.length, 1);
-  assert.equal((await (await request(api(""))).json()).seatKey.edges.length, 1);
-  assert.equal((await request(api(""))).headers.get("ETag"), '"3"');
   const keyNeedles = [Buffer.from(await crypto.subtle.exportKey("raw", tripKey)), Buffer.from(await crypto.subtle.exportKey("pkcs8", seatKeys.x25519.privateKey)), Buffer.from(await crypto.subtle.exportKey("pkcs8", seatKeys.ed25519.privateKey)), Buffer.from(await crypto.subtle.exportKey("pkcs8", pSeat.x25519.privateKey)), Buffer.from(await crypto.subtle.exportKey("pkcs8", pSeat.ed25519.privateKey))].flatMap(b => [b.toString("base64url"), b.toString("base64")]);
   // A footprint (#480): a participant leaves one during the trip, and the owner one as the page leaves it on opening (#481,
   // `auto`; another seat, so the minute's limit is not met); the owner reads both, and no revision moves. A viewer is refused

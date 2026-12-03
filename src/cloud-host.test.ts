@@ -284,6 +284,26 @@ describe("a loopback origin for local development", () => {
     expect((await get("0".repeat(31))).status).toBe(404);
     expect((await get("A".repeat(32))).status).toBe(404);
   });
+  test("manifest: answered without counting the address or touching the store", async () => {
+    const t = await setup(), ip = { "cf-connecting-ip": "198.51.100.77" };
+    const manifest = (method = "GET") => t.host.fetch(new Request(`${origin}/v1/c/${t.created.id}/manifest.webmanifest`, { method, headers: ip }));
+    const before = await (await manifest()).text();
+    // The address spends its 300 a minute on the ordinary API, and is refused there with the rate message ...
+    let refused: Response | undefined;
+    for (let i = 0; i < 400 && !refused; i++) { const r = await t.host.fetch(new Request(`${origin}/v1/c/${t.created.id}`, { headers: ip })); if (r.status === 429) refused = r; }
+    expect(refused?.status).toBe(429);
+    expect(await refused!.text()).toContain("操作が多すぎます");
+    // ... and the manifest of the same address is still answered, GET and HEAD.
+    const get = await manifest(), head = await manifest("HEAD");
+    expect(get.status).toBe(200); expect(head.status).toBe(200);
+    expect(await get.text()).toBe(before);
+    // With the store's count and read both failing, the manifest is still the same 200.
+    const boom = () => { throw new Error("store down"); };
+    t.host.store.rate = boom; t.host.store.get = boom;
+    const down = await manifest();
+    expect(down.status).toBe(200);
+    expect(await down.text()).toBe(before);
+  });
   test("CSP: images and scripts come only from the host itself; connections also go to Anthropic, and nowhere else", async () => {
     // The footprint map's background (#563) comes from the same origin: MapLibre's worker is a file beside app.js and the
     // map tiles are ranges of /map/*.pmtiles, so the policy needs nothing added (aws/README.md「足あとの地図の背景（地図データ）」).
@@ -1289,6 +1309,108 @@ describe("passkeys", () => {
     const stored = (t.db.db.query("SELECT payload FROM trip_capsules").get() as any).payload as string;
     expect(stored).toContain(replacement.id); expect(stored).not.toContain(device.id);
     for (const c of [first, second, fourth, fifth]) expect(stored).not.toContain(c.challenge);
+  });
+  test("a passkey registered on another trip's seat is taken only with its signature, and opens that seat only", async () => {
+    type T = Awaited<ReturnType<typeof setup>>;
+    // A trip with an owner and two plain participant seats; the stored sessions are read straight from its database.
+    const trip = async () => {
+      const t = await setup(), owner = await stepUp(t.request, await t.login(t.created.url)); await t.sealByOwner(owner);
+      const invite = await (await t.request("/grants", "POST", { role: "participant", label: "p", seats: 2, expiresAt: t.seed.spec.lifecycle.purgeAt, confirm: true }, owner)).json();
+      return { t, owner, first: await t.login(invite.url), second: await t.login(invite.url) };
+    };
+    const stored = (t: T) => JSON.parse((t.db.db.query("SELECT payload FROM trip_capsules").get() as { payload: string }).payload).sessions.map((s: any) => s.passkey?.id ?? null) as Array<string | null>;
+    const body = async (r: Response) => (await r.json()) as { error?: string };
+    const x = await trip(), y = await trip(), z = await trip(), device = fakeAuthenticator();
+    // Trip X's seat makes the passkey the usual way.
+    const made = await challenge(x.t);
+    expect((await x.t.request("/passkey", "POST", { challenge: made.challenge, ...device.register(made.challenge) }, x.first)).status).toBe(200);
+    // Trip Y's seat takes the same passkey from its public key and a signature of Y's own challenge.
+    const before = stored(y.t), once = await challenge(y.t);
+    const wrongKey = await y.t.request("/passkey", "POST", { challenge: once.challenge, ...device.remembered(once.challenge, { key: generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey }) }, y.first);
+    expect(wrongKey.status).toBe(400); expect((await body(wrongKey)).error).toBe("パスキーを登録できませんでした"); expect(stored(y.t)).toEqual(before);
+    // A signature of another trip's challenge is not a signature of this one's.
+    const foreign = await challenge(z.t), foreignSent = await y.t.request("/passkey", "POST", { challenge: foreign.challenge, ...device.remembered(foreign.challenge) }, y.first);
+    expect(foreignSent.status).toBe(401); expect((await body(foreignSent)).error).toBe("もう一度やり直してください"); expect(stored(y.t)).toEqual(before);
+    // A challenge that signed one thing signs nothing else: the signature must be of the challenge sent.
+    const other = await challenge(y.t), mismatched = await y.t.request("/passkey", "POST", { challenge: once.challenge, ...device.remembered(other.challenge) }, y.first);
+    expect(mismatched.status).toBe(400); expect(stored(y.t)).toEqual(before);
+    // The two shapes do not mix: a created passkey's fields with the signature, or a remembered one without its key, are no input at all.
+    const mixed = await y.t.request("/passkey", "POST", { challenge: once.challenge, ...device.register(once.challenge), signature: device.remembered(once.challenge).signature }, y.first);
+    expect(mixed.status).toBe(400); expect((await body(mixed)).error).toBe("入力内容を確認してください");
+    const { publicKey: _, ...keyless } = device.remembered(once.challenge);
+    expect((await y.t.request("/passkey", "POST", { challenge: once.challenge, ...keyless }, y.first)).status).toBe(400); expect(stored(y.t)).toEqual(before);
+    // The real thing: 200, and the passkey is Y's seat's.
+    expect((await y.t.request("/passkey", "POST", { challenge: once.challenge, ...device.remembered(once.challenge) }, y.first)).status).toBe(200);
+    expect(stored(y.t)).toContain(device.id);
+    // Its challenge is used up.
+    const replay = await y.t.request("/passkey", "POST", { challenge: once.challenge, ...device.remembered(once.challenge) }, y.second);
+    expect(replay.status).toBe(401); expect((await body(replay)).error).toBe("もう一度やり直してください");
+    // Another seat of Y cannot take the passkey the first seat holds.
+    const dup = await challenge(y.t), duplicate = await y.t.request("/passkey", "POST", { challenge: dup.challenge, ...device.remembered(dup.challenge) }, y.second);
+    expect(duplicate.status).toBe(400); expect((await body(duplicate)).error).toBe("パスキーを登録できませんでした");
+    // A seat that has a passkey does not swap it for another without checking with the one it has.
+    const held = stored(y.t), next = fakeAuthenticator(), swap = await challenge(y.t), swapped = await y.t.request("/passkey", "POST", { challenge: swap.challenge, ...next.remembered(swap.challenge) }, y.first);
+    expect(swapped.status).toBe(401); expect((await body(swapped)).error).toBe("パスキーで本人確認してください"); expect(stored(y.t)).toEqual(held);
+    // A check with the challenge that registers is no check.
+    const same = await challenge(y.t), reused = await y.t.request("/passkey", "POST", { challenge: same.challenge, ...next.remembered(same.challenge), check: { challenge: same.challenge, id: device.id, ...device.assert(same.challenge) } }, y.first);
+    expect(reused.status).toBe(401); expect(stored(y.t)).toEqual(held);
+    // The passkey brings back Y's seat, and checks it. Trip Z, where it was never registered, takes it for nothing.
+    const back = async (t: T, d: typeof device) => { const c = (await challenge(t)).challenge; return t.request("/passkey/session", "POST", { challenge: c, id: d.id, ...d.assert(c) }); };
+    expect((await back(y.t, device)).status).toBe(200); now += 61000; // the login rate limit is 15 a minute
+    const refused = await back(z.t, device); expect(refused.status).toBe(401); expect((await body(refused)).error).toBe("この端末の登録は失効したか、期限が切れました");
+    const verifyOn = await challenge(z.t), verified = await z.t.request("/passkey/verify", "POST", { challenge: verifyOn.challenge, id: device.id, ...device.assert(verifyOn.challenge) }, z.first);
+    expect(verified.status).toBe(401); expect((await body(verified)).error).toBe("本人確認できませんでした");
+    // Replacing X's passkey leaves Y's seat on the one it took.
+    const replacement = fakeAuthenticator(), check = await challenge(x.t), fresh = await challenge(x.t);
+    expect((await x.t.request("/passkey", "POST", { challenge: fresh.challenge, ...replacement.register(fresh.challenge), check: { challenge: check.challenge, id: device.id, ...device.assert(check.challenge) } }, x.first)).status).toBe(200);
+    expect(stored(x.t)).toContain(replacement.id); now += 61000;
+    expect((await back(y.t, device)).status).toBe(200); expect((await back(x.t, device)).status).toBe(401);
+  });
+
+  test("a seat's own passkey handed in again keeps the highest counter seen, and an id in another spelling is no passkey", async () => {
+    const t = await setup(), owner = await stepUp(t.request, await t.login(t.created.url)); await t.sealByOwner(owner);
+    const invite = await (await t.request("/grants", "POST", { role: "participant", label: "p", seats: 1, expiresAt: t.seed.spec.lifecycle.purgeAt, confirm: true }, owner)).json();
+    const seat = await t.login(invite.url), device = fakeAuthenticator();
+    const passkeyOf = () => (JSON.parse((t.db.db.query("SELECT payload FROM trip_capsules").get() as { payload: string }).payload).sessions as Array<{ passkey?: { id: string; counter: number } }>).map(s => s.passkey).find(p => p?.id === device.id);
+    device.setCounter(3); const made = await challenge(t);
+    expect((await t.request("/passkey", "POST", { challenge: made.challenge, ...device.register(made.challenge) }, seat)).status).toBe(200);
+    expect(passkeyOf()!.counter).toBe(3);
+    // The id spelled with a stray bit decodes to the same bytes: refused, so it never sits beside the real one as another passkey.
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_", odd = await challenge(t), check0 = await challenge(t);
+    device.setCounter(4); const sent = device.remembered(odd.challenge); device.setCounter(5);
+    const spelled = await t.request("/passkey", "POST", { challenge: odd.challenge, ...sent, id: sent.id.slice(0, -1) + alphabet[alphabet.indexOf(sent.id.at(-1)!) ^ 1], check: { challenge: check0.challenge, id: device.id, ...device.assert(check0.challenge) } }, seat);
+    expect(spelled.status).toBe(400); expect(((await spelled.json()) as { error: string }).error).toBe("パスキーを登録できませんでした"); expect(passkeyOf()!.counter).toBe(3);
+    // The same passkey again: its own assertion carries 6, the check made after it 9. The seat keeps 9, not the 6 checked from zero.
+    now += 61000; const again = await challenge(t), check = await challenge(t);
+    device.setCounter(6); const candidate = device.remembered(again.challenge); device.setCounter(9);
+    expect((await t.request("/passkey", "POST", { challenge: again.challenge, ...candidate, check: { challenge: check.challenge, id: device.id, ...device.assert(check.challenge) } }, seat)).status).toBe(200);
+    expect(passkeyOf()!.counter).toBe(9);
+    const back = async (n: number) => { device.setCounter(n); const c = (await challenge(t)).challenge; return t.request("/passkey/session", "POST", { challenge: c, id: device.id, ...device.assert(c) }); };
+    // The same holds when the stored key is spelled another way than the one handed in: a seat registered by the created shape
+    // keeps the key string as sent (here with a stray bit), and the id alone says it is the seat's own passkey.
+    {
+      const s2 = await setup(), o2 = await stepUp(s2.request, await s2.login(s2.created.url)); await s2.sealByOwner(o2);
+      const i2 = await (await s2.request("/grants", "POST", { role: "participant", label: "p", seats: 1, expiresAt: s2.seed.spec.lifecycle.purgeAt, confirm: true }, o2)).json();
+      const seat2 = await s2.login(i2.url), d2 = fakeAuthenticator(), counterOf = () => (JSON.parse((s2.db.db.query("SELECT payload FROM trip_capsules").get() as { payload: string }).payload).sessions as Array<{ passkey?: { id: string; counter: number; publicKey: string } }>).map(s => s.passkey).find(p => p?.id === d2.id)!;
+      d2.setCounter(3); const m2 = await challenge(s2), created = d2.register(m2.challenge), respelt = created.publicKey.slice(0, -1) + alphabet[alphabet.indexOf(created.publicKey.at(-1)!) ^ 1];
+      expect(Buffer.from(respelt, "base64url").equals(Buffer.from(created.publicKey, "base64url"))).toBe(true); expect(respelt).not.toBe(created.publicKey);
+      expect((await s2.request("/passkey", "POST", { challenge: m2.challenge, ...created, publicKey: respelt }, seat2)).status).toBe(200);
+      expect(counterOf().publicKey).toBe(respelt);
+      const a2 = await challenge(s2), c2 = await challenge(s2);
+      d2.setCounter(6); const cand = d2.remembered(a2.challenge); d2.setCounter(9);
+      expect((await s2.request("/passkey", "POST", { challenge: a2.challenge, ...cand, check: { challenge: c2.challenge, id: d2.id, ...d2.assert(c2.challenge) } }, seat2)).status).toBe(200);
+      expect(counterOf().counter).toBe(9);
+      // Another key handed in under the same id is another passkey: it starts from its own counter (here an authenticator that
+      // never counts), not the 9 of the key it replaces, so it is not locked out of the seat it now holds.
+      const other = fakeAuthenticator(), a3 = await challenge(s2), c3 = await challenge(s2);
+      d2.setCounter(10);
+      expect((await s2.request("/passkey", "POST", { challenge: a3.challenge, ...other.remembered(a3.challenge), id: d2.id, check: { challenge: c3.challenge, id: d2.id, ...d2.assert(c3.challenge) } }, seat2)).status).toBe(200);
+      expect(counterOf().counter).toBe(0);
+      now += 61000; const c4 = (await challenge(s2)).challenge;
+      expect((await s2.request("/passkey/session", "POST", { challenge: c4, id: d2.id, ...other.assert(c4) })).status).toBe(200);
+    }
+    now += 61000; const stale = await back(8); expect(stale.status).toBe(401); expect(((await stale.json()) as { error: string }).error).toBe("この端末の登録は失効したか、期限が切れました");
+    expect((await back(10)).status).toBe(200);
   });
   test("a passkey returns the same member without consuming a seat; revocation closes it", async () => {
     const t = await setup(), owner = await stepUp(t.request, await t.login(t.created.url)), device = fakeAuthenticator();

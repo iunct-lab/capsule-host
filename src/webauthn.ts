@@ -45,4 +45,28 @@ export function verifyAssertion(input: { clientDataJSON: string; authenticatorDa
   return counter;
 }
 
+// A passkey the browser made earlier and remembers (its credential id and public key), put on one more seat: what it owns is
+// shown by an assertion of this ceremony's challenge: verifyAssertion checks the key's kind, the ceremony and the signature, as at sign-in.
+// The id is not part of what is signed, which is no different from a registration: the attestation is "none". It is taken only
+// in the one spelling and the length a registration stores (unpadded base64url with no stray bits, 1 to 1023 bytes), so two
+// spellings of one id never pass a comparison of strings as two passkeys; the public key is held to one spelling as well.
+export function verifyPossession(input: { id: string; clientDataJSON: string; authenticatorData: string; signature: string; publicKey: string; algorithm: number }, expected: Expected, now: number): Passkey {
+  const id = bytes(input.id);
+  if (id.length < 1 || id.length > 1023 || id.toString("base64url") !== input.id || bytes(input.publicKey).toString("base64url") !== input.publicKey) refuse();
+  const passkey: Passkey = { id: input.id, publicKey: input.publicKey, algorithm: input.algorithm as -7 | -257, counter: 0, created: now };
+  return { ...passkey, counter: verifyAssertion(input, expected, passkey) };
+}
+
+// Whether two stored passkeys are one credential: the same id and the same key, however each key string is spelled or encoded
+// (a compressed or an uncompressed point, another DER). Both are parsed and their numbers compared (the JWK's x and y, or n and e):
+// an exported DER keeps the form it was given on some runtimes. A key that does not parse is the same as nothing.
+export function samePasskey(a: Passkey, b: Passkey): boolean {
+  if (a.id !== b.id || a.algorithm !== b.algorithm) return false;
+  try {
+    const j = publicKey(a.publicKey, a.algorithm).export({ format: "jwk" }), k = publicKey(b.publicKey, b.algorithm).export({ format: "jwk" });
+    const same = (x: unknown, y: unknown) => typeof x === "string" && x !== "" && x === y;
+    return j.kty === k.kty && (j.kty === "EC" ? j.crv === k.crv && same(j.x, k.x) && same(j.y, k.y) : j.kty === "RSA" && same(j.n, k.n) && same(j.e, k.e));
+  } catch { return false; }
+}
+
 export const rpIdOf = (origin: string) => new URL(origin).hostname;

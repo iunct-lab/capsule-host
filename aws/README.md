@@ -54,30 +54,28 @@ AssetsBucket出力で指定された非公開S3へ `dist/public/` の7ファイ�
 | `BudgetLimitUsd` / `BudgetEmail` | `0` / 空 | アカウント全体の月額予算の通知（下の「保存・費用・残る検証」） |
 | `PermissionsBoundary` | 空 | スタックのロール（`HostRole`・`WebRole`）に付ける権限境界。使わなければ空のまま |
 
-パラメータだけを変える（コードは配置し直さない）ときは `aws cloudformation update-stack --use-previous-template` に、変えるものを `ParameterValue=…`、ほかの全部を `UsePreviousValue=true` で渡す（渡さなかったパラメータは既定値に戻る）。今のパラメータの一覧は `aws cloudformation describe-stacks --stack-name $STACK --query 'Stacks[0].Parameters[].ParameterKey'` で見える。Lambda の環境変数を `update-function-configuration` で直接書かない（解決済みの秘密を含む全変数の書き直しになり、テンプレートとずれる）。
+パラメータだけを変える（コードは配置し直さない）ときは、スタックが今持つパラメータの一覧から引数を作り、変更セットで更新する。変えるもの以外は `UsePreviousValue=true` で渡す（渡さなかったパラメータは既定値に戻るので、一覧は手で書かず、スタックから取る。旧テンプレートのパラメータも前の値のまま残る）。値は `"…"` で包んで渡すので、カンマ区切りの値も 1 つの値になる。
 
-```sh
-aws cloudformation update-stack --stack-name $STACK --use-previous-template \
-  --capabilities CAPABILITY_IAM CAPABILITY_AUTO_EXPAND \
-  --region ap-northeast-1 --profile YOUR_PROFILE \
-  --parameters \
-    ParameterKey=WebCodeBucket,UsePreviousValue=true \
-    ParameterKey=WebCodeVersion,UsePreviousValue=true \
-    ParameterKey=WebRateLimit,UsePreviousValue=true \
-    ParameterKey=PublicOrigin,UsePreviousValue=true \
-    ParameterKey=ReservedConcurrency,UsePreviousValue=true \
-    ParameterKey=ClaimCountries,UsePreviousValue=true \
-    ParameterKey=DisabledActions,UsePreviousValue=true \
-    ParameterKey=Photos,ParameterValue='1' \
-    ParameterKey=AssistModel,UsePreviousValue=true \
-    ParameterKey=BudgetLimitUsd,UsePreviousValue=true \
-    ParameterKey=BudgetEmail,UsePreviousValue=true \
-    ParameterKey=PermissionsBoundary,UsePreviousValue=true
-aws cloudformation wait stack-update-complete --stack-name $STACK \
-  --region ap-northeast-1 --profile YOUR_PROFILE
+```bash
+STACK=<スタック名> REGION=ap-northeast-1 PROFILE=YOUR_PROFILE
+KEY=Photos VALUE=1        # 変えるパラメータとその値。値はカンマを含んでよい（例 KEY=ClaimCountries VALUE=JP,US）、空なら VALUE=
+ARGS=()
+for k in $(aws cloudformation describe-stacks --stack-name $STACK --region $REGION --profile $PROFILE \
+    --query 'Stacks[0].Parameters[].ParameterKey' --output text); do
+  [ "$k" = "$KEY" ] || ARGS+=("ParameterKey=$k,UsePreviousValue=true")
+done
+ARGS+=("ParameterKey=$KEY,ParameterValue=\"$VALUE\"")
+CS=params-$(date +%Y%m%d%H%M%S)
+aws cloudformation create-change-set --stack-name $STACK --change-set-name $CS --use-previous-template \
+  --capabilities CAPABILITY_IAM CAPABILITY_AUTO_EXPAND --region $REGION --profile $PROFILE --parameters "${ARGS[@]}"
+aws cloudformation wait change-set-create-complete --stack-name $STACK --change-set-name $CS --region $REGION --profile $PROFILE
+aws cloudformation describe-change-set --stack-name $STACK --change-set-name $CS --region $REGION --profile $PROFILE \
+  --query 'Changes[].ResourceChange.[Action,LogicalResourceId,Replacement]' --output table
+aws cloudformation execute-change-set --stack-name $STACK --change-set-name $CS --region $REGION --profile $PROFILE
+aws cloudformation wait stack-update-complete --stack-name $STACK --region $REGION --profile $PROFILE
 ```
 
-例は `Photos` を変える形で、変えるものをその 1 つと入れ替える。テンプレートにパラメータを足したら、この例にも足す（今の一覧は上の `describe-stacks` の問い合わせ）。`PermissionsBoundary` は、それを持つテンプレートを配置した後のスタックでだけ付くので、まだ付いていないスタックでは、その行を除き、1 つ前の行（`BudgetEmail`）の末尾の `\` も除く（残すと次の `wait` の行が `update-stack` の引数につながる）。
+`describe-change-set` の表で、`Data`・`Assets`・`Media` が置き換え・削除になっていないことを見てから実行する。配置に実行ロールを使う環境（`update-stack` を持たず、実行ロールを渡す変更セットだけを許すロール）では、`create-change-set` に `--role-arn <実行ロール>` を足す。Lambda の環境変数を `update-function-configuration` で直接書かない（解決済みの秘密を含む全変数の書き直しになり、テンプレートとずれる）。
 
 ### 写真の置き場（`Media`）
 
@@ -129,7 +127,7 @@ bun aws/verify.ts https://DISTRIBUTION.cloudfront.net FUNCTION_NAME YOUR_PROFILE
 
 旅行は、owner が席を取った直後に暗号化してから回す（Host は暗号化していない旅行を、owner が暗号化するまで開かない。下の「暗号化していない旅行」）。暗号化の前には、`ui=2` の無い要求の 409「画面を更新してください」、招待・編集・足あとの 409「オーナーがこの旅行を暗号化するまで開けません」、owner と運用者の一覧の `mustSeal` を確かめ、暗号化の後は、メンバーが、鍵を運ぶ招待リンクで鍵を受け取ってから読み書きする。出力の `AWS verification passed, on trips sealed by their owners right after claiming the seat` の行で、全部の場面が回ったことが分かる。
 
-メンバーの権限の変更も見る: owner が参加者の席を、招待を作り直さずに編集者 → 閲覧者 → 参加者と変え、同じ Cookie のまま権限が変わること、owner 以外からの変更が 403 になること、履歴にメンバーの id と前後の権限が残ることを確かめる。
+メンバーの権限の変更も見る: owner が、鍵だけのリンクで鍵を受け取った後の参加者の席を、招待を作り直さずに編集者 → 閲覧者 → 参加者と変え、同じ Cookie のまま権限が変わること、owner 以外からの変更が 403 になること、履歴にメンバーの id と前後の権限が残ることを確かめる。
 
 暗号化した旅行の場面では、旅行の鍵を替えることも見る: 鍵を持つ参加者を失効させた後に owner の `GET` が `rekey: "auto"` を返し、owner のブラウザと同じ部品（`src/trip-keys.ts`）で `POST rekey` を送ると、残った参加者が新しい世代を開けて owner の署名と認め、失効した参加者の世代 1 の鍵では開けない。続けて `/recover` の後、新しい owner が参加者から鍵を受け取ると `rekey: "ask"` になり、`keep` で消える（成功行の `trip key replaced`。ローカルの Host は `/recover` に発行者の権限を渡さないので、ここで確かめる）。テーブルの中身を読む確かめ（保存された payload の暗号文が全部世代 2 で `departed`・`previous` が無いこと、個人のメモと旅程の題が平文で残っていないこと、写真の prefix の件数）は、実旅行を読まないように、`aws/verify.ts` が名前で見分ける検証用のスタックでだけ行い、ほかのスタックでは `scan: …飛ばした` と出す。
 
@@ -215,7 +213,7 @@ Host は平文の旅行を使わない（`src/cloud-host.ts` の `mustSeal`）�
 
 画面から旅程を作るとき、Host は作成者が登録した自分の Anthropic API キーで Anthropic の Messages API を呼ぶ（鍵の扱いは仕様書の「5.8 地図データ・写真・API キー」）。AWS 側にあるのは次のものだけ。
 
-- パラメータ `AssistModel`（既定 `claude-haiku-5-5`）。使うモデルで、画面からは選べない。変えるときは `--parameters ParameterKey=AssistModel,ParameterValue=<モデル ID>` と、ほかのパラメータの `UsePreviousValue=true`
+- パラメータ `AssistModel`（既定 `claude-haiku-5-5`）。使うモデルで、画面からは選べない。変えるときは上の「パラメータ」の手順を `KEY=AssistModel VALUE=<モデル ID>` で回す
 - Parameter Store: `/capsule-host/<スタック名>/creator-key/<作成者の ID>` の SecureString（AWS 管理キー `aws/ssm`）。値はアプリ層で封じた暗号文で、平文の鍵ではない（`sk-ant-` で始まらない）。IAM は `ssm:PutParameter` / `GetParameter` / `DeleteParameter` / `AddTagsToResource` / `ListTagsForResource`（Web Function のロールはタグは付けるだけ）をこのパスの下だけに、`ssm:GetParametersByPath` をこのパスそのものに（`Host` のロールだけ）許す
 - 期限: 5 分ごとの掃除（`aws/template.yaml` の `Host` の `Cleanup`）が、旅行の掃除の後に、最後に使ってから 30 日たった鍵を消す。使った時刻は登録・上書き（`LastModifiedDate`）と生成（タグ `used`）の遅い方。消えた作成者には画面がもう一度鍵の登録を求める。鍵の掃除が失敗したときは `aws logs tail` に `sweep:keys` の行が出る（旅行の掃除は済んでいる）。標準パラメータのままでタグも無料なので、費用は 0 のまま（Advanced tier のパラメータポリシーは使わない）
 - 起動: 生成は Web Function が Event Function（`Host`。環境変数 `CAPSULE_EVENT_FUNCTION`）を `InvocationType: Event` で起動して行う。IAM は `lambda:InvokeFunction` を Web Function のロールに `Host` の ARN だけ許す。非同期呼び出しの再試行は 0 回、イベントの寿命は 60 秒（`EventInvokeConfig`）

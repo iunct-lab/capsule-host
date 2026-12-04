@@ -3431,6 +3431,52 @@ describe("sealed trip", () => {
     expect((await t.request("/freeze", "POST", { confirm: true }, t.owner, (await t.read()).v.document.revision)).status).toBe(200);
     expect((await t.send({ type: "notes", body: "メモ" })).status).toBe(403);
   });
+  // No trip is used plain ("plain trips are refused"), so an item is dropped here, as the screen sends it: the operation has no words to seal.
+  test("drop: owner and editor remove an item; participant and viewer get 403 with the reason; an unknown id is 404 and changes nothing", async () => {
+    const t = await sealedTrip(), editor = await invite(t, t.owner, "editor"), member = await invite(t, t.owner), viewer = await invite(t, t.owner, "viewer");
+    const error = async (r: Response) => [r.status, (await r.json()).error], ids = async () => (await t.read()).plain.document.items.map(i => i.id);
+    const before = t.stored().document; expect(await ids()).toEqual(["arrival", "dinner", "walk"]);
+    expect(await error(await t.send({ type: "drop", id: "dinner" }, member))).toEqual([403, "確定旅程の編集はオーナー・編集者のみです"]);
+    // A viewer is refused every write to the document before the kind of it is looked at.
+    expect(await error(await t.send({ type: "drop", id: "dinner" }, viewer))).toEqual([403, "読み取り専用です"]);
+    expect(await error(await t.send({ type: "drop", id: "nowhere" }))).toEqual([404, "予定が見つかりません"]);
+    // Against a version the trip has left: refused as any write is.
+    expect((await t.request("/document", "PATCH", { type: "drop", id: "dinner" }, t.owner, before.revision - 1)).status).toBe(409);
+    expect(t.stored().document).toEqual(before); expect((await t.request("", "GET", undefined, t.owner)).headers.get("ETag")).toBe(`"${before.revision}"`);
+    // The owner's: that item alone goes. The others are what they were, order, time and version.
+    const r = await t.send({ type: "drop", id: "dinner" }); expect(r.status).toBe(200); expect(await r.json()).toEqual({ revision: before.revision + 1 });
+    expect(t.stored().document.items).toEqual(before.items.filter((i: { id: string }) => i.id !== "dinner")); expect(await ids()).toEqual(["arrival", "walk"]);
+    expect((await t.send({ type: "drop", id: "walk" }, editor)).status).toBe(200); expect(await ids()).toEqual(["arrival"]);
+    // What is gone cannot be dropped again.
+    expect(await error(await t.send({ type: "drop", id: "walk" }, editor))).toEqual([404, "予定が見つかりません"]);
+    // Once sharing has ended the plan stays as it is, for the owner too.
+    expect((await t.request("/freeze", "POST", { confirm: true }, t.owner, (await t.read()).v.document.revision)).status).toBe(200);
+    expect(await error(await t.send({ type: "drop", id: "arrival" }))).toEqual([403, "読み取り専用です"]); expect(await ids()).toEqual(["arrival"]);
+  });
+  test("drop: a suggestion added to the plan can be added again once its item is dropped", async () => {
+    const t = await sealedTrip(), { plain } = await t.read(), day = plain.document.items[0]!.day, sid = plain.document.suggestions[0]!.id;
+    const kept = () => t.stored().document.suggestions.find((s: { id: string }) => s.id === sid) as { promoted: boolean; itemId?: string };
+    expect((await t.send({ type: "promote", id: sid, day })).status).toBe(200);
+    const made = kept().itemId!; expect(kept().promoted).toBe(true); expect(t.stored().document.items.some((i: { id: string }) => i.id === made)).toBe(true);
+    // Another item dropped leaves it added: only the item it made gives it back.
+    expect((await t.send({ type: "drop", id: "walk" })).status).toBe(200); expect(kept().promoted).toBe(true);
+    expect((await t.send({ type: "drop", id: made })).status).toBe(200); expect(kept().promoted).toBe(false);
+    expect((await t.read()).plain.document.suggestions.find(s => s.id === sid)).toMatchObject({ body: "朝市に行きたい", promoted: false });
+    // Added again: a new item of its own.
+    expect((await t.send({ type: "promote", id: sid, day })).status).toBe(200);
+    expect(kept().promoted).toBe(true); expect(kept().itemId).not.toBe(made); expect(t.stored().document.items.some((i: { id: string }) => i.id === kept().itemId)).toBe(true);
+  });
+  test("drop: a sealed item is removed by its id alone", async () => {
+    const t = await sealedTrip(), before = t.stored().document, gone = before.items.find((i: { id: string }) => i.id === "dinner") as { id: string; sealed: string };
+    // The operation is the id and nothing else: one that brings the item's words, plain or sealed, is refused and changes nothing.
+    for (const extra of [{ title: "夕食" }, { sealed: gone.sealed }, { item: gone }]) expect((await t.raw({ type: "drop", id: "dinner", ...extra })).status).toBe(400);
+    expect(t.stored().document).toEqual(before);
+    // Sent with no key at hand, as it is: the host takes the ciphertext out unread and leaves the others' as they were.
+    expect((await t.raw({ type: "drop", id: "dinner" })).status).toBe(200);
+    expect(t.stored().document.items).toEqual(before.items.filter((i: { id: string }) => i.id !== "dinner"));
+    expect(JSON.stringify(t.stored())).not.toContain(gone.sealed);
+    expect((await t.read()).plain.document.items.map(i => i.title)).toEqual(["集合", "公園の散歩"]);
+  });
   test("形: ciphertext without a generation, plain words and dates outside the trip are 400; well-formed ciphertext passes unread", async () => {
     const t = await sealedTrip(), { plain } = await t.read(), day = plain.document.items[0]!.day;
     const item = (over: object) => ({ type: "item", item: { id: "x1", day, revision: 1, sealed: fake(), ...over } });
@@ -3721,6 +3767,18 @@ describe("sealed footprints and names", () => {
       expect((await t.request("/revise", "POST", { spec: v.spec, document: { ...s.document, reflections: v.document.reflections }, confirm: true }, t.owner, v.document.revision)).status).toBe(200);
       expect((await t.list(t.owner))[0]).not.toHaveProperty("itineraryItemId");
       expect(t.stored().media[0]).not.toHaveProperty("itineraryItemId");
+    });
+    test("photo link: a chosen item that is dropped lets the photo go", async () => {
+      const t = await withMedia(), { m } = t, a = await t.upload(m.participant.cookie), b = await t.upload(m.other.cookie);
+      const link = (id: string, itemId: string, cookie: string) => t.request("/media", "PATCH", { type: "link", id, itemId }, cookie);
+      expect((await link(a.id, "dinner", m.participant.cookie)).status).toBe(200); expect((await link(b.id, "walk", m.other.cookie)).status).toBe(200);
+      const chosen = async () => Object.fromEntries((await t.list(t.owner) as Array<{ id: string; itineraryItemId?: string }>).map(p => [p.id, p.itineraryItemId]));
+      expect(await chosen()).toEqual({ [a.id]: "dinner", [b.id]: "walk" });
+      // The editor drops the item (PATCH document): its photo goes back to its time, and the one under another item stays there.
+      expect((await t.request("/document", "PATCH", { type: "drop", id: "dinner" }, m.editor.cookie, t.stored().document.revision)).status).toBe(200);
+      expect(await chosen()).toEqual({ [a.id]: undefined, [b.id]: "walk" });
+      const kept = t.stored().media as Array<{ id: string; itineraryItemId?: string }>;
+      expect(kept.find(p => p.id === a.id)).not.toHaveProperty("itineraryItemId"); expect(kept.find(p => p.id === b.id)).toHaveProperty("itineraryItemId", "walk");
     });
     test("photo caption: a sealed caption by the uploader, owner and editor; a plain one is 400; null removes it", async () => {
       const t = await withMedia(), { m } = t, a = await t.upload(m.participant.cookie);

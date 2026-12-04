@@ -7,7 +7,7 @@ import { refuse, type DomainKit, type Asked } from "./kit";
 import { localDay } from "./fields";
 import { validate, validateSealed, untimed, stateOf, operationSchema, sealedOperationSchema, sealedSpecSchema, sealedDocumentSchema, type Spec, type Document, type SealedSpec, type SealedDocument, type Operation, type SealedOperation } from "./schema";
 import { exportFiles, tripHtml, tripMarkdown, zip } from "./export";
-import { refusal, reviseText, reviseTrip, undoTrip, same, type Previous } from "./revise";
+import { refusal, reviseText, reviseTrip, undoTrip, unpromote, same, type Previous } from "./revise";
 import { recipe } from "./recipe";
 import { check } from "./validate";
 import { extract, explain } from "./paste";
@@ -54,9 +54,9 @@ export type SharedDoc = Omit<Doc, "items" | "suggestions"> & { suggestions: Arra
 export function applyShared({ spec, role, state, seat, now }: Pick<Asked<{ modules: Array<{ id: string; kind: string }>; navigation: string[]; collaboration: Spec["collaboration"] }, unknown>, "spec" | "role" | "state" | "seat" | "now">, op: Operation | SealedOperation, doc: SharedDoc, suggestion: { promoted?: false } = {}) {
   const editor = role === "owner" || role === "editor";
   if (state === "reflection" && !editor && op.type !== "reflect") refuse(403, "旅行後は思い出のみ追記できます");
-  if (!editor && ["item", "promote", "notes", "include", "move", "checklist", "budget", "rewrite", "remove"].includes(op.type)) refuse(403, "確定旅程の編集はオーナー・編集者のみです");
+  if (!editor && ["item", "promote", "notes", "include", "move", "checklist", "budget", "rewrite", "remove", "drop"].includes(op.type)) refuse(403, "確定旅程の編集はオーナー・編集者のみです");
   if (!editor && ((op.type === "suggest" && !spec.collaboration.participantSuggestions) || (op.type === "comment" && !spec.collaboration.participantComments) || (op.type === "check" && !spec.collaboration.participantChecklist))) refuse(403, "この操作は許可されていません");
-  const kinds: Record<string, string> = { check: "checklist", suggest: "suggestion-board", comment: "suggestion-board", reflect: "reflection", include: "reflection", item: "day-timeline", promote: "suggestion-board", notes: "notes", move: "day-timeline", checklist: "checklist", budget: "budget", rewrite: "suggestion-board", remove: "suggestion-board" };
+  const kinds: Record<string, string> = { check: "checklist", suggest: "suggestion-board", comment: "suggestion-board", reflect: "reflection", include: "reflection", item: "day-timeline", promote: "suggestion-board", notes: "notes", move: "day-timeline", checklist: "checklist", budget: "budget", rewrite: "suggestion-board", remove: "suggestion-board", drop: "day-timeline" };
   if (!spec.modules.some(m => m.kind === kinds[op.type] && spec.navigation.includes(m.id))) refuse(403, "このモジュールは無効です");
   if (op.type === "check") { const t = doc.checklist.find(x => x.id === op.id); if (!t) refuse(404, "項目が見つかりません"); t.done = op.done; }
   // A sealed post keeps the id its words were sealed against, and the seat that wrote it.
@@ -155,6 +155,8 @@ export const tripKit: DomainKit<TripSpec, TripDocument> = {
       doc.items.splice(to, 0, item);
       const retimed = retime(doc.items, to, spec.timezone); if (retimed) { doc.items[to] = retimed; moved = { id: retimed.id, startsAt: retimed.startsAt! }; }
     }
+    // Only that item goes: the others keep their order, times and versions. A suggestion it was made from can be added again.
+    if (op.type === "drop") { const i = doc.items.findIndex(x => x.id === op.id); if (i < 0) refuse(404, "予定が見つかりません"); doc.items.splice(i, 1); unpromote(doc); }
     doc.revision++; try { tripKit.validate(spec, doc, created, sealed); } catch { refuse(400, "旅程の日付・内容・容量を確認してください"); }
     return moved ? { moved } : {};
   },

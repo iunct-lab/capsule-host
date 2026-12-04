@@ -154,7 +154,7 @@ describe("sealed trip records", () => {
       { type: "item", item: { id: "new1", kind: "meal", status: "proposed", title: "昼食", day: doc.items[0]!.day, revision: 1 }, after: "arrival" },
       { type: "promote", id: "s1", day: doc.items[0]!.day }, { type: "notes", body: "メモ" }, { type: "move", id: "walk", before: null },
       { type: "checklist", checklist: [{ id: "c1", title: "傘" }] }, { type: "budget", budget: [{ id: "b1", title: "宿", amount: 1000, description: "" }] },
-      { type: "remove", list: "comments", id: "m1" },
+      { type: "remove", list: "comments", id: "m1" }, { type: "drop", id: "walk" },
     ];
     // The words are looked for in the whole sealed form: none of them can turn up by chance in a hex id or base64url ciphertext.
     // The amount is digits, which can (an id ending …b10001), so it is looked at in its own field: sealed, and opening to 1000.
@@ -170,6 +170,9 @@ describe("sealed trip records", () => {
       return out;
     };
     for (const op of ops) await check(op);
+    // Taking an item out says only which one: the operation goes as it is, with none of the item's title or text, plain or sealed.
+    expect(await sealOperation(key, "trip-a", 1, { type: "drop", id: "walk" }, doc)).toEqual({ type: "drop", id: "walk" });
+    await expect(sealOperation(key, "trip-a", 1, { type: "drop", id: "walk", title: "公園の散歩" }, doc)).rejects.toThrow();
     // New ids holding 1000 pass the same checks.
     const uuid = spyOn(crypto, "randomUUID").mockReturnValue("00000000-0000-4000-8000-000000001000" as ReturnType<typeof crypto.randomUUID>);
     try {

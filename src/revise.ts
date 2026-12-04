@@ -111,10 +111,10 @@ export function refusal(current: Pick<Spec, "modules">, updated: Pick<Spec, "mod
   if (current.modules.some(m => !updated.modules.some(n => n.id === m.id && n.kind === m.kind))) return "今あるページは消せません";
   if (+new Date(updated.lifecycle.purgeAt) <= now) return "削除期限は今より後にしてください";
 }
-// A suggestion promoted to an item that a revise or an undo then dropped can be promoted again. Done before the diff, so the preview and the title
-// confirmation describe what is saved. A suggestion without `itemId`
-// (promoted before the host kept it) stays "promoted": there is no telling which item it made.
-export function unpromote(doc: Document) { for (const s of doc.suggestions) if (s.promoted && s.itemId && !doc.items.some(i => i.id === s.itemId)) s.promoted = false; }
+// A suggestion promoted to an item that a revise, an undo or a `drop` (src/trip-kit.ts) then took out can be promoted again. In a revise
+// and an undo it is done before the diff, so the preview and the title confirmation describe what is saved. A suggestion without `itemId`
+// (promoted before the host kept it) stays "promoted": there is no telling which item it made. Only ids are read, so a sealed document is treated the same.
+export function unpromote(doc: { items: Array<{ id: string }>; suggestions: Array<{ promoted: boolean; itemId?: string }> }) { for (const s of doc.suggestions) if (s.promoted && s.itemId && !doc.items.some(i => i.id === s.itemId)) s.promoted = false; }
 
 // A chat's answer to "revise this trip", checked as a new trip is and set against the trip as it stands. Only the items the
 // trip already held without a time may stay so; an item the answer adds or times needs a time, as in a new trip. The same text

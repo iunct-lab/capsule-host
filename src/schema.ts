@@ -180,6 +180,8 @@ export const operationSchema = z.discriminatedUnion("type", [
   // The whole list at once, as the screen's form holds it, stored trimmed; the shape and the ranges are left to `validate` below.
   z.object({ type: z.literal("checklist"), checklist: z.array(z.object({ id: z.string(), title: z.string().trim() }).strict()).max(200) }).strict(),
   z.object({ type: z.literal("budget"), budget: z.array(z.object({ id: z.string(), title: z.string().trim(), amount: z.number(), description: z.string().trim() }).strict()).max(100) }).strict(),
+  // One item taken out of the plan, by its id alone. Kept last: the sealed form and a board pick the others by their place in this list.
+  z.object({ type: z.literal("drop"), id: z.string() }).strict(),
 ]);
 export type Operation = z.infer<typeof operationSchema>;
 // The same asks in a sealed trip: the words arrive as ciphertext. A post's id is the screen's, since its words are sealed
@@ -197,6 +199,7 @@ export const sealedOperationSchema = z.discriminatedUnion("type", [
   operationSchema.options[10],
   z.object({ type: z.literal("checklist"), checklist: z.array(z.object({ id: z.string(), title: cipher(CIPHER.short) }).strict()).max(200) }).strict(),
   z.object({ type: z.literal("budget"), budget: z.array(z.object({ id: z.string(), title: cipher(CIPHER.short), amount: cipher(CIPHER.amount), description: cipher(CIPHER.text) }).strict()).max(100) }).strict(),
+  operationSchema.options[13],
 ]);
 export type SealedOperation = z.infer<typeof sealedOperationSchema>;
 // A new trip gives every item a time: one not yet decided is written anyway and marked `timeTentative`. Only publishing

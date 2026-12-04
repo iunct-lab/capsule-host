@@ -364,7 +364,7 @@ const newId = () => crypto.randomUUID().replace(/-/g, ""), shapes = documentSche
 export async function sealOperation(key: CryptoKey, capsuleId: string, generation: number, input: unknown, document: Document | BoardDocument): Promise<SealedOperation> {
   const op = operationSchema.parse(input), f = (kind: RecordKind, id: string, field: string, plain: string) => sealField(key, capsuleId, generation, kind, id, field, plain);
   switch (op.type) {
-    case "check": case "include": case "move": case "remove": return op;
+    case "check": case "include": case "move": case "remove": case "drop": return op;
     case "suggest": case "comment": case "reflect": {
       const id = newId(), kind = ({ suggest: "suggestion", comment: "comment", reflect: "reflection" } as const)[op.type];
       return { type: op.type, id, author: await f(kind, id, "author", op.author), body: await f(kind, id, "body", op.body) };

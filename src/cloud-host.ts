@@ -1322,7 +1322,7 @@ export class CloudHost {
 }
 // The same for every trip but its id (no title: the Host cannot read one, and a cookie-less request must learn nothing).
 export function tripManifest(id: string) {
-  return { id: `/c/${id}`, start_url: `/c/${id}`, scope: `/c/${id}`, name: "旅のカプセル", short_name: "旅のカプセル", display: "standalone", background_color: "#f7f5ef", theme_color: "#355a47", icons: [{ src: "/icon.svg", sizes: "any", type: "image/svg+xml" }] };
+  return { id: `/c/${id}`, start_url: `/c/${id}`, scope: `/c/${id}`, name: "旅のカプセル", short_name: "旅のカプセル", display: "standalone", background_color: "#f7f5ef", theme_color: "#355a47", icons: [{ src: "/icon-192.png", sizes: "192x192", type: "image/png" }, { src: "/icon-512.png", sizes: "512x512", type: "image/png" }, { src: "/icon.svg", sizes: "any", type: "image/svg+xml" }] };
 }
 // HSTS only means something on https; local development runs on http loopback.
 export function secure(response: Response, origin: string) {

@@ -62,8 +62,10 @@ seed.document.items = [["one", "一番目の予定", "09:00"], ["two", "二番�
 
 // --- the browser
 // Port 0: Chrome picks a free one and writes it to the profile, so the script only ever talks to the browser it started.
+// --enable-unsafe-swiftshader: headless Chrome without a GPU has no WebGL unless it is let fall back to SwiftShader (Chrome for
+// Testing 159 gives none without it), and MapLibre draws the trip map with WebGL: no map, no .trip-map .spot (#1294).
 const profile = mkdtempSync(join(tmpdir(), "capsule-verify-ui-"));
-const chrome = spawn(chromePath, ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--hide-scrollbars", "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows", "about:blank"], { stdio: "ignore" });
+const chrome = spawn(chromePath, ["--headless=new", "--enable-unsafe-swiftshader", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--hide-scrollbars", "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows", "about:blank"], { stdio: "ignore" });
 let endpoint = ""; for (let i = 0; i < 50 && !endpoint; i++) { try { const [port, path] = readFileSync(join(profile, "DevToolsActivePort"), "utf8").trim().split("\n"); endpoint = `ws://127.0.0.1:${port}${path}`; } catch { await sleep(200); } }
 if (!endpoint) throw new Error("Chrome did not start");
 const ws = new WebSocket(endpoint); await new Promise((resolve, reject) => { ws.addEventListener("open", resolve, { once: true }); ws.addEventListener("error", () => reject(new Error("could not connect to Chrome")), { once: true }); });

@@ -28,6 +28,8 @@ const assets = new Map([
   ["/map.js", { body: await mapBuild.outputs[0]!.text(), type: "text/javascript; charset=utf-8" }],
   ["/maplibre-worker.mjs", { body: readFileSync(`${root}/node_modules/maplibre-gl/dist/maplibre-gl-worker.mjs`, "utf8"), type: "text/javascript; charset=utf-8" }],
   ["/icon.svg", { body: readFileSync(`${root}/src/icon.svg`, "utf8"), type: "image/svg+xml" }],
+  ["/icon-192.png", { body: readFileSync(`${root}/src/icon-192.png`), type: "image/png" }],
+  ["/icon-512.png", { body: readFileSync(`${root}/src/icon-512.png`), type: "image/png" }],
   ["/map.css", { body: readFileSync(`${root}/node_modules/maplibre-gl/dist/maplibre-gl.css`, "utf8"), type: "text/css; charset=utf-8" }],
 ]);
 const start = process.env.CAPSULE_TRIP_START ?? new Date().toISOString().slice(0, 10);

@@ -275,7 +275,7 @@ describe("a loopback origin for local development", () => {
     const text = await real.text(), json = JSON.parse(text);
     expect((await other.text()).replaceAll("0".repeat(32), "<id>")).toBe(text.replaceAll(t.created.id, "<id>"));
     expect(await withCookie.text()).toBe(text);
-    expect(json).toEqual({ id: `/c/${t.created.id}`, start_url: `/c/${t.created.id}`, scope: `/c/${t.created.id}`, name: "旅のカプセル", short_name: "旅のカプセル", display: "standalone", background_color: "#f7f5ef", theme_color: "#355a47", icons: [{ src: "/icon.svg", sizes: "any", type: "image/svg+xml" }] });
+    expect(json).toEqual({ id: `/c/${t.created.id}`, start_url: `/c/${t.created.id}`, scope: `/c/${t.created.id}`, name: "旅のカプセル", short_name: "旅のカプセル", display: "standalone", background_color: "#f7f5ef", theme_color: "#355a47", icons: [{ src: "/icon-192.png", sizes: "192x192", type: "image/png" }, { src: "/icon-512.png", sizes: "512x512", type: "image/png" }, { src: "/icon.svg", sizes: "any", type: "image/svg+xml" }] });
     // The colours are the only "#" in it; the fragment of the trip's link (k=, t=) and its secret are not.
     for (const secret of ["k=", "t=", new URL(t.created.url).hash.slice(1), t.created.grantId]) expect(text).not.toContain(secret);
     expect([json.id, json.start_url, json.scope].some(v => v.includes("#"))).toBe(false);

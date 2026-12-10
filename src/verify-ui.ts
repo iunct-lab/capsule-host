@@ -2207,6 +2207,32 @@ async function sealed() {
   await owner.reload(); await photoTab(owner); await attach(owner, [{ name: "c.jpg", b64: ownerPhoto }]);
   await owner.until(`${message} === "1 枚を上げました。" && ${loaded(3)}`, 30000);
   await owner.size(375, 812, true); assert.equal(await owner.evaluate(`document.documentElement.scrollWidth <= 375`), true, "the photos page runs off the side at 375px"); await owner.size(390, 844, true);
+  // #1259: 写真付き ZIP of these three photos, from the owner's 旅を保存. The page fetches and opens each display image and counts
+  // them (3 / 3); the ZIP holds the ZIP's files and photos/001–003.jpg and track.geojson, no photo has EXIF, and its index.html opened
+  // from file:// shows the three pictures. The participant's and the viewer's 旅を保存 have no such button; the owner's has it after
+  // sharing ends (the trip answered as frozen, as in (k)). 共有・管理 says the photos go with the trip.
+  const photoZip = join(sealedDownloads, `${sealedName}-photos.zip`), photoZipped = join(profile, "photo-zip"), withPhotos = [...files, "photos/001.jpg", "photos/002.jpg", "photos/003.jpg", "track.geojson"].sort();
+  const pressPhotoZip = async () => {
+    await openSave(owner); assert.equal(await owner!.evaluate(`document.querySelector("#dialog").textContent.includes("写真は旅行の削除と一緒に消えます。残したい写真はこの ZIP で持ち出してください。")`), true);
+    await owner!.evaluate(`document.querySelector('#dialog [data-action="save-photo-zip"]').click()`); await owner!.until(`${message} === "写真付き ZIP を保存しました。"`, 30000);
+    assert.equal(await owner!.evaluate(`document.querySelector("#dialog [data-photo-zip-progress]").textContent`), "写真 3 / 3 枚を入れました");
+    for (let i = 0; i < 100 && !existsSync(photoZip); i++) await sleep(100); await sleep(300);
+    assert.deepEqual(unzip("-Z1", photoZip).split("\n").filter(Boolean).sort(), withPhotos, "the photo ZIP does not hold the ZIP's files, the photos and track.geojson");
+    await closeDialog(owner!);
+  };
+  await pressPhotoZip();
+  for (const n of ["001", "002", "003"]) { const b = Bun.spawnSync(["unzip", "-p", photoZip, `photos/${n}.jpg`]).stdout; assert.deepEqual([b[0], b[1], b.includes("Exif")], [255, 216, false], `photos/${n}.jpg is no JPEG or has EXIF`); }
+  assert.equal(Bun.spawnSync(["unzip", "-q", photoZip, "-d", photoZipped]).exitCode, 0);
+  const local = await page(390, 844, true); await local.cdp("Page.navigate", { url: `file://${join(photoZipped, "index.html")}` });
+  await local.until(`document.querySelectorAll("img").length === 3 && [...document.querySelectorAll("img")].every(i => i.complete && i.naturalWidth > 0)`, 20000); await local.close();
+  for (const p of [reader, viewer]) { await openSave(p); assert.equal(await p.evaluate(`!!document.querySelector('#dialog [data-action="save-photo-zip"]')`), false, "a participant or a viewer has 写真付き ZIP"); await closeDialog(p); }
+  await manageOpen(); assert.equal(await owner.evaluate(`document.querySelector("#dialog").textContent.includes("削除前に『旅を保存』で書き出してください。写真は旅行と一緒に消えるので、「写真付き ZIP を保存」で持ち出してください")`), true); await closeDialog(owner);
+  const banner = await owner.evaluate(`document.querySelector(".lifecycle").textContent`) as string;
+  if (banner.includes("削除前に")) assert.ok(banner.includes("「写真付き ZIP を保存」で持ち出してください"), `the banner does not ask for the photo ZIP: ${banner}`);
+  rmSync(photoZip);
+  await owner.evaluate(`(() => { const real = window.fetch; window.fetch = async (...a) => { const r = await real(...a); if (!String(a[0]).split("?")[0].endsWith("/v1/c/${capsuleId}")) return r; const v = await r.json(); return Response.json({ ...v, state: "frozen" }); }; document.querySelector('[data-action="reload"]').click(); return true; })()`);
+  await owner.until(`document.querySelector(".lifecycle").textContent.includes("共有終了")`);
+  await pressPhotoZip(); await owner.reload(); await owner.evaluate(answerYes); await photoTab(owner); await owner.until(loaded(3), 30000);
   // The viewer's page, still on 写真, is redrawn by the 20-second refresh with the photo another member put up (photos move no revision).
   await viewer.until(`${photoIds}.length === 3`, 30000);
   const ownerId = ((await owner.evaluate(photoRecords)) as Array<{ id: string; mine: boolean }>).find(r => r.mine)!.id;

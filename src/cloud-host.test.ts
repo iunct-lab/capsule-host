@@ -1,6 +1,6 @@
 import { describe, test, expect, afterEach } from "bun:test";
 import { createHash, generateKeyPairSync } from "node:crypto";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Anthropic from "@anthropic-ai/sdk";
@@ -3680,6 +3680,20 @@ describe("sealed footprints and names", () => {
       expect(await error((await t.upload(t.owner)).res)).toEqual([403, "共有終了後は変更できません"]);
       expect(await t.list(t.owner)).toHaveLength(3);
       expect((await t.image(t.owner, a.id)).status).toBe(200);
+    });
+    // The photo ZIP (#442) is made by the page from the display images: after sharing ends the owner still gets them as they were
+    // put up, the other members' seats having gone with their links; after a purge nobody does, and the images are gone from the store.
+    test("photo: after sharing ends the owner still gets the display image, and after a purge nobody does", async () => {
+      const t = await withMedia(), { m } = t;
+      const a = await t.upload(m.participant.cookie); expect(a.res.status).toBe(201);
+      expect((await t.request("/freeze", "POST", { confirm: true }, await stepUp(t.request, t.owner), t.stored().document.revision)).status).toBe(200);
+      const kept = await t.image(t.owner, a.id);
+      expect(kept.status).toBe(200); expect(new Uint8Array(await kept.arrayBuffer())).toEqual(new Uint8Array(5000).fill(1));
+      expect(await error(await t.image(m.participant.cookie, a.id))).toEqual([401, "この端末の登録は失効したか、期限が切れました"]);
+      expect(readdirSync(t.dir, { recursive: true }).length).toBeGreaterThan(0);
+      expect((await t.request("/purge", "POST", { title: t.seed.spec.title }, await stepUp(t.request, t.owner))).status).toBe(200);
+      expect(await error(await t.image(t.owner, a.id))).toEqual([410, "この旅のカプセルは削除されました"]);
+      expect(readdirSync(t.dir, { recursive: true }).filter(f => statSync(join(t.dir, String(f))).isFile())).toEqual([]);
     });
     test("photo: the host keeps the ciphertext as given and the record keeps capturedAt in plain and location only as ciphertext", async () => {
       const t = await withMedia(), { m } = t;

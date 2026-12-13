@@ -16,7 +16,8 @@
     "check": "bun run typecheck && bun test src scripts && bun run build"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^1.1.0",
+    "@anthropic-ai/sdk": "^1.17.0",
+    "@aws-sdk/client-cloudwatch-logs": "^3.1155.0",
     "@aws-sdk/client-dynamodb": "^3.1155.0",
     "@aws-sdk/client-lambda": "^3.1155.0",
     "@aws-sdk/client-s3": "^3.1151.0",

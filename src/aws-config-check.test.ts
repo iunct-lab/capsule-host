@@ -104,9 +104,9 @@ test("the expected values are the ones aws/template.yaml and aws/edge-logs.yaml 
   expect(assets).toContain(`EventType: ${EXPECTED.assets.functionEvent}`);
   expect(template).toContain(`OriginProtocolPolicy: ${EXPECTED.api.originProtocolPolicy}`);
   expect(template.match(/OriginAccessControlId: !Ref \w+/g)).toEqual(["OriginAccessControlId: !Ref Access", "OriginAccessControlId: !Ref WebAccess"]);
-  // Logs, WebLogs and WebLogsLocal; and cdn.
-  expect(template.match(new RegExp(`RetentionInDays: ${EXPECTED.retentionInDays}\\b`, "g"))).toHaveLength(3);
-  expect(template.match(/RetentionInDays: \d+/g)).toHaveLength(3);
+  // Logs, WebLogs, WebLogsLocal, StatsLogs and StatsFunctionLogs (#1332); and cdn.
+  expect(template.match(new RegExp(`RetentionInDays: ${EXPECTED.retentionInDays}\\b`, "g"))).toHaveLength(5);
+  expect(template.match(/RetentionInDays: \d+/g)).toHaveLength(5);
   expect(edge).toContain(`RetentionInDays: ${EXPECTED.retentionInDays}\n`);
   expect(template).toContain(`BudgetType: ${EXPECTED.budget.type}`);
   expect(template).toContain(`TimeUnit: ${EXPECTED.budget.timeUnit}`);

@@ -42,7 +42,7 @@ try {
 
   const host = `/aws/lambda/${output("FunctionName")}`, own = `/capsule-host/${stack}/`;
   const groups = [...await logGroups(region, host), ...await logGroups(region, own), ...await logGroups("us-east-1", `${own}cdn`)];
-  checks.push(...compareRetention(groups, { "Logs（Host）": host, "WebLogs": `${own}web`, "WebLogsLocal": `${own}web.local`, "cdn（us-east-1）": `${own}cdn` }));
+  checks.push(...compareRetention(groups, { "Logs（Host）": host, "WebLogs": `${own}web`, "WebLogsLocal": `${own}web.local`, "StatsLogs": `${own}stats`, "cdn（us-east-1）": `${own}cdn` }));
 
   const notes: string[] = [];
   if (budgetToo) {

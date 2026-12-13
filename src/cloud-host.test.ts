@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Anthropic from "@anthropic-ai/sdk";
 import { CloudHost, secure } from "./cloud-host";
+import { anthropicGenerate } from "./assist";
 import { tripKit } from "./trip-kit";
 import { refuse, type DomainKit } from "./kit";
 import { z } from "zod";
@@ -987,6 +988,15 @@ describe("footprints", () => {
     expect((await t.request("/purge", "POST", { title: t.seed.spec.title }, await stepUp(t.request, m.owner))).status).toBe(200);
     expect((await add(t, m.participant)).status).toBe(410);
     expect((await t.request("", "GET", undefined, m.participant)).status).toBe(410);
+  });
+  test("footprint-interval: a second point within a minute is refused with the same text, and its log line carries the code", async () => {
+    const t = await setup(), m = await members(t), lines: Array<Record<string, unknown>> = [];
+    t.host.log = line => { lines.push(line); };
+    now = during;
+    expect((await add(t, m.participant)).status).toBe(200);
+    now += 59999;
+    expect(await error(await add(t, m.participant))).toEqual([429, "足あとは1分に1回までです"]);
+    expect(lines.find(l => l.status === 429)).toMatchObject({ capsule: t.created.id, action: "footprints", method: "PATCH", reason: "footprint-interval" });
   });
   test("footprint auto: kept and read by every role, false refused, the limits and roles still apply", async () => {
     const t = await setup(), m = await members(t);
@@ -3132,6 +3142,40 @@ describe("assist", () => {
     const { id } = await (await start(t)).json() as { id: string };
     await t.host.runAssist(id);
     expect(t.calls).toHaveLength(1);
+  });
+  // The real generation: anthropicGenerate (the SDK with its retries off), the same one a deployed host runs. Only Anthropic's fetch is faked.
+  function liveAssistHost() { const t = assistHost(); t.host.env.ASSIST = { generate: anthropicGenerate, dispatch: t.host.env.ASSIST!.dispatch }; return t; }
+  // Anthropic's side only: the SDK reads the global fetch when a client is made, so this swaps it for the test's and puts the real one back.
+  // Every call to api.anthropic.com is counted in `asked`; the Host's own requests never go through it.
+  async function withAnthropic<T>(answer: () => Response, run: () => Promise<T>) {
+    const real = globalThis.fetch, asked: string[] = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (!url.startsWith("https://api.anthropic.com/")) return real(input, init);
+      asked.push(url);
+      return answer();
+    }) as typeof fetch;
+    try { return { result: await run(), asked }; } finally { globalThis.fetch = real; }
+  }
+  // Part of an answer, then the body drops: the TypeError fetch raises when the connection goes part-way through.
+  const cutAnswer = () => new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('{"type":"message","content":[{"type":"text","text":"旅程の')); }, pull(c) { c.error(new TypeError("terminated")); } }), { status: 200, headers: { "content-type": "application/json" } });
+  const apiError = (status: number, type: string, message: string) => () => new Response(JSON.stringify({ type: "error", error: { type, message }, request_id: "req_test" }), { status, headers: { "content-type": "application/json" } });
+  test("a generation whose connection drops mid-answer fails with the connection's reason, and is asked once", async () => {
+    const t = liveAssistHost(); await register(t);
+    const { id } = await (await start(t)).json() as { id: string };
+    const { asked } = await withAnthropic(cutAnswer, () => t.host.runAssist(id));
+    expect(await (await t.send("/v1/assist/" + id)).json()).toEqual({ state: "failed", message: "生成に失敗しました。もう一度試すか、作り方をコピーしてチャットで作ってください（原因: Anthropic に接続できないか、時間内に答えが返りませんでした）" });
+    expect(asked).toHaveLength(1);  // the SDK does not send the cut request again: a second send is a second answer on the key's bill
+  });
+  test("what Anthropic said in a 400 reaches the key's owner whole, up to 150 characters", async () => {
+    const said = "リクエストの形式が正しくありません。" + "0123456789".repeat(13) + "ab";  // 150 characters
+    expect([...said].length).toBe(150);
+    const t = liveAssistHost(); await register(t);
+    const { id } = await (await start(t)).json() as { id: string };
+    const { asked } = await withAnthropic(apiError(400, "invalid_request_error", said), () => t.host.runAssist(id));
+    const failed = await (await t.send("/v1/assist/" + id)).json() as { state: string; message: string };
+    expect(failed.state).toBe("failed"); expect(failed.message).toContain("（原因: 400 invalid_request_error。" + said + "）");
+    expect(asked).toHaveLength(1);
   });
   test("a new trip is asked for with one answer and nobody to ask, and today's date first", async () => {
     const t = assistHost(); await register(t);

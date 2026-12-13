@@ -14,7 +14,8 @@ import { openField, sealField, openPhotoImage, openPhotoLocation, sealPhoto, typ
 import { privateReviseText, takePrivate, privateDiff } from "./private-revise";
 import { droppable, expiredIn, listedRow, shared, withPasskey, type Joined } from "./joined";
 import { linkNote, memberTags, revokeConfirm, revokeNote, waitingSeats, type ListedGrant } from "./seat-status";
-import { canInstall } from "./device";
+import { canInstall, deviceLabel } from "./device";
+import { diagnosis, entries as diagnosticEntries, record, type Code } from "./diagnostics";
 import { autoDue, footprints, spotsOf, type Point } from "./footprints";
 import type { MapCamera, MapData } from "./map";
 import { itemAt, linkPhotos, photoDays, photoInstant, photoPlace, photosPageShown, photosUploadable, type Shown } from "./moments";
@@ -73,15 +74,42 @@ const stateNames = { draft: "公開前のプレビュー", active: "旅の準備
 const statusNames = { confirmed: "決定", proposed: "候補・要確認", cancelled: "中止" };
 const kindNames = { transport: "移動", stay: "宿泊", activity: "お出かけ", meal: "食事", note: "メモ" };
 function notice(text: string, error = false) { const el = document.querySelector<HTMLElement>("#message")!; el.textContent = text; el.className = error ? "message error" : "message"; el.hidden = false; if (dialog.open) { let status = dialog.querySelector<HTMLElement>(".dialog-message"); if (!status) { status = document.createElement("p"); status.className = "dialog-message"; status.setAttribute("role", "status"); dialog.prepend(status); } status.textContent = text; } }
+// What a failure leaves for the diagnosis (src/diagnostics.ts): its code, and the response status when it has one. Nothing else.
+// An error is kept once under each code: the place where it happens keeps it (api(), a passkey's check), and a caller that keeps
+// what it catches under the same code (boot(), passkeyError) passes over it; one under another code (a key replacement stopped
+// by its read) is kept too. A cancel is kept under none. `status` is given apart when the error carries none (a body that is not JSON).
+const keptErrors = new WeakMap<object, Set<Code>>(), cancels = new WeakSet<object>();
+const noteFailed = (code: Code, err?: unknown, status = (err as { status?: unknown } | undefined)?.status) => {
+  if (err && typeof err === "object") { if (cancels.has(err)) return; const codes = keptErrors.get(err) ?? new Set(); if (codes.has(code)) return; keptErrors.set(err, codes.add(code)); }
+  try { record(sessionStorage, code, { status }); } catch { /* a browser that keeps nothing */ }
+};
+// An error thrown again in other words is the failure already kept.
+const sameFailure = (from: unknown, again: Error) => { const codes = from && typeof from === "object" ? keptErrors.get(from) : undefined; if (codes) keptErrors.set(again, new Set(codes)); return again; };
+// A passkey this page cannot use after the OS made or gave it (no PRF output, a browser it does not support): kept as it is thrown.
+const passkeyRefused = (message: string) => { const err = new Error(message); noteFailed("passkey-failed", err); return err; };
+// Every passkey ceremony goes through these two, so each failure of the OS side is kept where it happens: not a cancel
+// (NotAllowedError) nor a passive request this page called off (AbortError). The host's side is kept in api() (passkeyPath).
+const keptCeremony = (p: Promise<Credential | null>) => p.catch(err => { if (!["NotAllowedError", "AbortError"].includes((err as Error).name)) noteFailed("passkey-failed", err); throw err; });
+const credentialGet = (options: CredentialRequestOptions) => keptCeremony(navigator.credentials.get(options));
+const credentialCreate = (options: CredentialCreationOptions) => keptCeremony(navigator.credentials.create(options));
+// The host's side of a passkey: its challenge, a check, a sign-in, a registration (a seat's or a creator's).
+const passkeyPath = /^\/v1\/(c\/[^/]+\/passkey(\/|$)|(c\/[^/]+\/)?creators\/(challenge|session|register)$)/;
+// What a failed request is kept as: a read of the trip, or the host's side of a passkey. Others are kept by their callers.
+const keptAs = (url: string, method: string): Code | undefined => passkeyPath.test(url) ? "passkey-failed" : method === "GET" && (url === `/v1/c/${id}` || url === "/v1/preview") ? "load-failed" : undefined;
+// boot()'s first read of a link that carries an invite's key: a 401 there goes on to join, which is no failure.
+let joinRead = false;
 // `revision` is the version a change was computed against, when that is not the one on screen (a revision's shown diff).
 // An owner's important action, or a creator's key or trip handover and deletion, answered 428 needs a passkey checked first: the
 // seat's passkey for an owner, a fresh sign-in for a creator. It is then sent once more as it was.
 async function api(action = "", method = "GET", body?: unknown, revision = view?.document.revision, retried = false): Promise<any> {
   const url = action.startsWith("/") ? action : `/v1/c/${id}/${action}`.replace(/\/$/, "");
   // ui=2: this screen draws a sealed trip and seals one at first; the host asks an older screen to reload (docs/design/trip-e2e.md §5).
-  const res = await fetch(url.startsWith("/v1/c/") ? `${url}${url.includes("?") ? "&" : "?"}ui=2` : url, { method, headers: { ...(body !== undefined ? { "Content-Type": "application/json" } : {}), ...(revision !== undefined ? { "If-Match": `"${revision}"` } : {}) }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+  const kept = keptAs(url, method);
+  const res = await fetch(url.startsWith("/v1/c/") ? `${url}${url.includes("?") ? "&" : "?"}ui=2` : url, { method, headers: { ...(body !== undefined ? { "Content-Type": "application/json" } : {}), ...(revision !== undefined ? { "If-Match": `"${revision}"` } : {}) }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) }).catch(err => { if (kept) noteFailed(kept, err); throw err; });
   if (res.status === 428 && !retried) {
-    try { await (url.startsWith("/v1/c/") ? stepUp() : creatorCheck()); } catch (err) { throw (err as Error).name === "NotAllowedError" ? new Error("パスキーの操作を中止しました。") : err; }
+    try { await (url.startsWith("/v1/c/") ? stepUp() : creatorCheck()); } catch (err) {
+      if ((err as Error).name !== "NotAllowedError") throw err;
+      const cancelled = new Error("パスキーの操作を中止しました。"); cancels.add(cancelled); throw cancelled; }  // a cancel: not a failure
     // The check that let the action through also wraps the seat's keys, if none is wrapped yet. After the action: it replaces the
     // owner's keys, which the action may name. Not after `rekey`: the keys on the page are of the generation just replaced.
     const prf = checkedPrf; checkedPrf = undefined;
@@ -91,11 +119,17 @@ async function api(action = "", method = "GET", body?: unknown, revision = view?
   }
   if (res.status === 204) return null;
   if (!res.ok) {
-    const data = await res.json(); if (res.status === 409) stale = true;
+    // A body that is not JSON (a gateway's 502/504 page, an edge's 429) is kept with its status. The error carries it only from 500
+    // up: 401/404/410 here lead to the join screen or to forgetting the trip's keys, which only the host's answer may.
+    const data = await res.json().catch(err => { if (kept) noteFailed(kept, err, res.status); throw res.status >= 500 ? Object.assign(err as Error, { status: res.status }) : err; }); if (res.status === 409) stale = true;
     // The owner replaced the trip key meanwhile: what this page sealed is of the older generation (spec「5.5 旅行の鍵を替える」). Read again to take the new one.
     if (res.status === 409 && data.error === "旅行の鍵が替わりました。開き直してください" && id) { await reload(); throw new Error("旅行の鍵が替わりました。もう一度保存してください"); }
-    throw Object.assign(new Error(data.error ?? "通信に失敗しました"), { status: res.status, gone: data.seat === "gone", ...(data.pending ? { pending: true, code: data.code as string } : {}) }); }
-  return res.json();
+    const failure = Object.assign(new Error(data.error ?? "通信に失敗しました"), { status: res.status, gone: data.seat === "gone", ...(data.pending ? { pending: true, code: data.code as string } : {}) });
+    // Waiting for the owner's approval is no failure to read the trip.
+    if (kept && !data.pending && !(joinRead && res.status === 401)) noteFailed(kept, failure);
+    throw failure; }
+  // An answer cut short, or a page that is not the host's (a captive portal's 200), is a failure of the request too.
+  return res.json().catch(err => { if (kept) noteFailed(kept, err); throw err; });
 }
 // The seat is held by the cookie this browser keeps. It is a bearer key: a copy opens the trip from any device, and nothing here
 // binds it to this one. Passkeys are optional for reading: a way back to the seat after its cookie is lost, the way in from a PC
@@ -139,7 +173,7 @@ async function unlock(prf: BufferSource, wrapped = view.privateKey!) {
 // `only`: right after a replacement the device still holds the old passkey too, which the host no longer takes (#759).
 async function prfAssertion(only?: ArrayBuffer) {
   const { challenge, rpId } = await api("passkey/challenge", "POST", {});
-  const credential = await navigator.credentials.get({ publicKey: { challenge: unb64(challenge), rpId, userVerification: "required", extensions: prfAsk, ...(only ? { allowCredentials: [{ id: only, type: "public-key" as const }] } : {}) } }) as PublicKeyCredential | null;
+  const credential = await credentialGet({ publicKey: { challenge: unb64(challenge), rpId, userVerification: "required", extensions: prfAsk, ...(only ? { allowCredentials: [{ id: only, type: "public-key" as const }] } : {}) } }) as PublicKeyCredential | null;
   if (!credential) throw new Error("この操作にはパスキーでの本人確認が必要です");
   const r = credential.response as AuthenticatorAssertionResponse;
   await api("passkey/verify", "POST", { challenge, id: credential.id, clientDataJSON: b64(r.clientDataJSON), authenticatorData: b64(r.authenticatorData), signature: b64(r.signature) });
@@ -176,7 +210,7 @@ async function keepSeat(x25519: string, secret: SeatSecret, ed25519?: string, ge
   try { localStorage.setItem(`seat-kept:${id}`, x25519); } catch { /* the mark only tells keyStatus which sentence to show */ }
   return "";
 }
-const seatNotKept = (reason: string) => notice(`旅行の鍵を受け取りましたが、この端末に残せませんでした（${reason}）。このページを閉じると、もう一度リンクを開くまで読めません。`, true);
+const seatNotKept = (reason: string) => { noteFailed("key-keep-failed"); notice(`旅行の鍵を受け取りましたが、この端末に残せませんでした（${reason}）。このページを閉じると、もう一度リンクを開くまで読めません。`, true); };
 const keptSeat = () => keyStore<{ x25519: string; ed25519?: string; secret: SeatSecret; generation?: number } | undefined>("readonly", s => s.get(`seat:${id}`)).catch(() => undefined);
 async function keepGeneration(generation: number) {
   const kept = await keptSeat();
@@ -208,9 +242,9 @@ async function openTripKey() {
   if (!k || !secret || (view.sealed && k.generation !== view.sealed.generation)) return;
   if (kept?.generation !== undefined && k.generation > kept.generation) {
     const self = view.self && await owns(secret, k) ? { id: view.self.id, ed25519: k.ed25519 } : undefined;
-    if (!self || !await acceptRekey({ self, known: kept.generation, capsuleId: id!, seats: view.seats ?? [], seatKey: k })) { keyRefused = true; return; }
+    if (!self || !await acceptRekey({ self, known: kept.generation, capsuleId: id!, seats: view.seats ?? [], seatKey: k })) { keyRefused = true; noteFailed("key-open-failed"); return; }
   }
-  tripKey = await unwrapTripKey(k.wrapped, k.ephemeral, secret.x25519, id!, k.generation).catch(() => undefined);
+  tripKey = await unwrapTripKey(k.wrapped, k.ephemeral, secret.x25519, id!, k.generation).catch(err => { noteFailed("key-open-failed", err); return undefined; });
   if (!tripKey) return;
   tripKeyFrom = `${id}/${k.x25519}/${k.wrapped}`;
   if (kept && kept.generation !== k.generation) await keepGeneration(k.generation);
@@ -297,6 +331,7 @@ async function takeLink() {
     // A failure on the way (no network, too many requests) leaves the link for the next reading.
     const final = (err as Error).name === "OperationError" || (err as { status?: number }).status === 409;
     if (final) sessionStorage.removeItem(linkSlot());
+    if ((err as Error).name === "OperationError") noteFailed("key-open-failed");
     notice((err as Error).name === "OperationError" ? "このリンクでは鍵を開けません。オーナーに新しいリンクを頼んでください" : (err as Error).message, true);
   }
   finally { takingLink = false; }
@@ -336,7 +371,7 @@ async function ensureMemoKey(): Promise<CryptoKey | undefined> {
   if (view.privateKey) { const kept = await memoKey(); if (kept) return kept; await readWithPasskey(); return memoKey(); }
   if (!passkeys) throw new Error(noPrf);
   if (!view.passkey) { if (!confirm("自分だけのメモは、運用者にも読めないようにパスキーで鍵をかけます。この端末でパスキーを登録して続けますか？")) return; await registerPasskey(); }
-  const prf = await prfAssertion(); if (!prf) throw new Error(noPrf);
+  const prf = await prfAssertion(); if (!prf) throw passkeyRefused(noPrf);
   const wrapped = await wrapMemoKey(await newMemoKey(), await wrappingKey(prf, id!), id!);
   await api("private", "PATCH", { type: "key", wrapped }); view.privateKey = wrapped; await unlock(prf); return memoKey();
 }
@@ -353,7 +388,7 @@ type Proof = { body: Record<string, string | number>; how: "made" | "kept"; id: 
 async function proveKept(kept: { id: string; publicKey: string; algorithm: number }): Promise<Proof | undefined> {
   const { challenge, rpId } = await api("passkey/challenge", "POST", {});
   let got: PublicKeyCredential | null = null;
-  try { got = await navigator.credentials.get({ publicKey: { challenge: unb64(challenge), rpId, userVerification: "required", allowCredentials: [{ id: unb64(kept.id), type: "public-key" }], extensions: prfAsk } }) as PublicKeyCredential | null; }
+  try { got = await credentialGet({ publicKey: { challenge: unb64(challenge), rpId, userVerification: "required", allowCredentials: [{ id: unb64(kept.id), type: "public-key" }], extensions: prfAsk } }) as PublicKeyCredential | null; }
   catch (err) { if ((err as Error).name !== "NotAllowedError") throw err; }
   if (!got) return;
   const a = got.response as AuthenticatorAssertionResponse;
@@ -362,18 +397,18 @@ async function proveKept(kept: { id: string; publicKey: string; algorithm: numbe
 // A new passkey. user.name is what the OS shows in its passkey list: one name for every trip, never a trip's title or a person's name.
 async function makePasskey(wantPrf: boolean): Promise<Proof | undefined> {
   const { challenge, rpId } = await api("passkey/challenge", "POST", {});
-  const credential = await navigator.credentials.create({ publicKey: { challenge: unb64(challenge), rp: { id: rpId, name: "旅のカプセル" }, user: { id: crypto.getRandomValues(new Uint8Array(16)), name: "旅のカプセル", displayName: "旅のカプセル" }, pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -257 }], authenticatorSelection: { residentKey: "required", userVerification: "required" }, attestation: "none", extensions: { prf: {} } } }) as PublicKeyCredential | null;
+  const credential = await credentialCreate({ publicKey: { challenge: unb64(challenge), rp: { id: rpId, name: "旅のカプセル" }, user: { id: crypto.getRandomValues(new Uint8Array(16)), name: "旅のカプセル", displayName: "旅のカプセル" }, pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -257 }], authenticatorSelection: { residentKey: "required", userVerification: "required" }, attestation: "none", extensions: { prf: {} } } }) as PublicKeyCredential | null;
   if (!credential) return;
   const r = credential.response as AuthenticatorAttestationResponse;
   // Safari 16.0-16.3 and Firefox before 119 have PublicKeyCredential without these, and this app reads the key rather than the attestation.
-  if (typeof r.getPublicKey !== "function" || typeof r.getAuthenticatorData !== "function") throw new Error("このブラウザのパスキーには対応していません。別のブラウザをお試しください");
+  if (typeof r.getPublicKey !== "function" || typeof r.getAuthenticatorData !== "function") throw passkeyRefused("このブラウザのパスキーには対応していません。別のブラウザをお試しください");
   const key = r.getPublicKey();
-  if (!key) throw new Error("この端末のパスキーには対応していません");
+  if (!key) throw passkeyRefused("この端末のパスキーには対応していません");
   // The new passkey's PRF output: given at creation by some authenticators, otherwise asked for once more (Chrome gives none at creation).
   let prf = wantPrf ? prfOf(credential) : undefined;
   if (wantPrf && !prf) {
     const again = await api("passkey/challenge", "POST", {});
-    const made = await navigator.credentials.get({ publicKey: { challenge: unb64(again.challenge), rpId: again.rpId, userVerification: "required", allowCredentials: [{ id: credential.rawId, type: "public-key" }], extensions: prfAsk } }) as PublicKeyCredential | null;
+    const made = await credentialGet({ publicKey: { challenge: unb64(again.challenge), rpId: again.rpId, userVerification: "required", allowCredentials: [{ id: credential.rawId, type: "public-key" }], extensions: prfAsk } }) as PublicKeyCredential | null;
     prf = made ? prfOf(made) : undefined;
   }
   const publicKey = b64(key), algorithm = r.getPublicKeyAlgorithm();
@@ -390,7 +425,7 @@ async function registerPasskey() {
   let seat = await seatSecret();
   if (view.passkey) {
     const asked = await api("passkey/challenge", "POST", {});
-    const current = await navigator.credentials.get({ publicKey: { challenge: unb64(asked.challenge), rpId: asked.rpId, userVerification: "required", extensions: prfAsk } }) as PublicKeyCredential | null;
+    const current = await credentialGet({ publicKey: { challenge: unb64(asked.challenge), rpId: asked.rpId, userVerification: "required", extensions: prfAsk } }) as PublicKeyCredential | null;
     if (!current) return;
     const a = current.response as AuthenticatorAssertionResponse;
     check = { challenge: asked.challenge, id: current.id, clientDataJSON: b64(a.clientDataJSON), authenticatorData: b64(a.authenticatorData), signature: b64(a.signature) };
@@ -429,7 +464,7 @@ async function registerPasskey() {
   const seats = Boolean(seat); let next: ArrayBuffer | undefined, privateKey: string | undefined;
   const hand = async (p: Proof) => {
     next = p.prf; privateKey = undefined;
-    if (memo) { if (!next) throw new Error(noPrf); privateKey = await wrapMemoKey(memo, await wrappingKey(next, id!), id!); }
+    if (memo) { if (!next) throw passkeyRefused(noPrf); privateKey = await wrapMemoKey(memo, await wrappingKey(next, id!), id!); }
     await api("passkey", "POST", { ...p.body, ...(check ? { check } : {}), ...(privateKey ? { privateKey } : {}) });
   };
   try {
@@ -438,7 +473,7 @@ async function registerPasskey() {
     // new seat): nothing was written and no challenge used, so a new passkey takes its place, with the same check.
     catch (err) { if (proof.how !== "kept" || (err as { status?: number }).status !== 400) throw err; askNew(unusable); const made = await makePasskey(Boolean(memo)); if (!made) return; proof = made; await hand(proof); }
   }
-  catch (err) { throw check && (err as Error).message === "パスキーで本人確認してください" ? new Error(`${(err as Error).message}。この旅行に登録した今のパスキーを選んでください。今のパスキーを失った場合は、オーナーに失効と再招待を頼んでください。`) : err; }
+  catch (err) { throw check && (err as Error).message === "パスキーで本人確認してください" ? sameFailure(err, new Error(`${(err as Error).message}。この旅行に登録した今のパスキーを選んでください。今のパスキーを失った場合は、オーナーに失効と再招待を頼んでください。`)) : err; }
   // The host took the replacement: tell the OS the old passkey is no longer used, so its list keeps the new one only.
   // The replaced passkey goes from the OS's list when this browser made it for this seat alone (droppable, asked before the row
   // takes the new one and with the passkey this device remembers from now on).
@@ -465,11 +500,11 @@ async function stepUp() {
     return registerPasskey();
   }
   const { challenge, rpId } = await api("passkey/challenge", "POST", {});
-  const credential = await navigator.credentials.get({ publicKey: { challenge: unb64(challenge), rpId, userVerification: "required", extensions: prfAsk } }) as PublicKeyCredential | null;
+  const credential = await credentialGet({ publicKey: { challenge: unb64(challenge), rpId, userVerification: "required", extensions: prfAsk } }) as PublicKeyCredential | null;
   if (!credential) throw new Error("この操作にはパスキーでの本人確認が必要です");
   const r = credential.response as AuthenticatorAssertionResponse;
   try { await api("passkey/verify", "POST", { challenge, id: credential.id, clientDataJSON: b64(r.clientDataJSON), authenticatorData: b64(r.authenticatorData), signature: b64(r.signature) }); }
-  catch (err) { throw new Error(`${(err as Error).message}。この旅行に登録したパスキーを選んでください。${lostPasskey}`); }
+  catch (err) { throw sameFailure(err, new Error(`${(err as Error).message}。この旅行に登録したパスキーを選んでください。${lostPasskey}`)); }
   rememberPasskey(id!, credential.id, "used");
   checkedPrf = prfOf(credential);
 }
@@ -485,7 +520,7 @@ async function passkeyLogin() {
   const fallback = fallbackExtension(await clientCapabilities(), location.origin);
   let credential: PublicKeyCredential | null;
   // No allowCredentials: the passkey is discoverable, so a PC can offer the phone's passkey through the OS's QR code.
-  const ask = (extensions: AuthenticationExtensionsClientInputs) => navigator.credentials.get({ publicKey: { challenge: unb64(challenge), rpId, userVerification: "required", extensions } }) as Promise<PublicKeyCredential | null>;
+  const ask = (extensions: AuthenticationExtensionsClientInputs) => credentialGet({ publicKey: { challenge: unb64(challenge), rpId, userVerification: "required", extensions } }) as Promise<PublicKeyCredential | null>;
   try { credential = await ask({ ...prfAsk, ...fallback }); }
   catch (err) {
     if (isFallbackError(err)) return notice(FALLBACK_NOTICE);
@@ -514,7 +549,7 @@ async function returnWithPasskey(credential: PublicKeyCredential, challenge: str
   }
 }
 // Cancelling the OS dialog is not an error worth a red banner.
-const passkeyError = (err: unknown) => (err as Error).name === "NotAllowedError" ? notice("パスキーの操作を中止しました。") : notice((err as Error).message, true);
+const passkeyError = (err: unknown) => { if ((err as Error).name === "NotAllowedError") notice("パスキーの操作を中止しました。"); else { noteFailed("passkey-failed", err); notice((err as Error).message, true); } };
 // The quiet candidate on a page with no seat (401 and join screens): choosing a passkey in it takes the same way back as the button.
 // The browser takes one request at a time, so every press that opens its own check (and a redraw) calls stopPassive first.
 let stopPassiveRun = () => {}, passiveGen = 0;
@@ -525,11 +560,11 @@ async function offerPassive() {
   if (!passkeys || !passiveSupported(await clientCapabilities()) || gen !== passiveGen) return;
   stopPassiveRun = passiveReturn({
     ask: () => api("passkey/challenge", "POST", {}),
-    get: (asked, signal) => navigator.credentials.get({ mediation: "conditional", uiMode: "passive", signal, publicKey: { challenge: unb64(asked.challenge), rpId: asked.rpId, userVerification: "required", extensions: prfAsk } } as CredentialRequestOptions & { uiMode: "passive" }),
+    get: (asked, signal) => credentialGet({ mediation: "conditional", uiMode: "passive", signal, publicKey: { challenge: unb64(asked.challenge), rpId: asked.rpId, userVerification: "required", extensions: prfAsk } } as CredentialRequestOptions & { uiMode: "passive" }),
     chosen: async (credential, challenge) => {
       try { await returnWithPasskey(credential, challenge); }
       // A passkey this trip has no seat for stays in the OS's list: it may be another trip's seat.
-      catch (err) { if ((err as { status?: number }).status === 401) { notice(UNKNOWN_PASSKEY_NOTICE, true); void offerPassive(); } else passkeyError(err); }
+      catch (err) { if ((err as { status?: number }).status === 401) { noteFailed("passkey-failed", err); notice(UNKNOWN_PASSKEY_NOTICE, true); void offerPassive(); } else passkeyError(err); }
     },
   });
 }
@@ -540,10 +575,10 @@ async function creatorRegister() {
   const { challenge, rpId } = await api("/v1/creators/challenge", "POST", { secret: creatorSecret });
   // A delegation link is redeemed under its trip, where this browser's owner seat goes with the request (#108).
   const register = creatorCapsule ? `/v1/c/${creatorCapsule}/creators/register` : "/v1/creators/register";
-  const credential = await navigator.credentials.create({ publicKey: { challenge: unb64(challenge), rp: { id: rpId, name: "旅のカプセル" }, user: { id: crypto.getRandomValues(new Uint8Array(16)), name: "旅のカプセルの作成者", displayName: "旅のカプセルの作成者" }, pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -257 }], authenticatorSelection: { residentKey: "required", userVerification: "required" }, attestation: "none" } }) as PublicKeyCredential | null;
+  const credential = await credentialCreate({ publicKey: { challenge: unb64(challenge), rp: { id: rpId, name: "旅のカプセル" }, user: { id: crypto.getRandomValues(new Uint8Array(16)), name: "旅のカプセルの作成者", displayName: "旅のカプセルの作成者" }, pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -257 }], authenticatorSelection: { residentKey: "required", userVerification: "required" }, attestation: "none" } }) as PublicKeyCredential | null;
   if (!credential) return;
   const r = credential.response as AuthenticatorAttestationResponse;
-  if (typeof r.getPublicKey !== "function" || typeof r.getAuthenticatorData !== "function" || !r.getPublicKey()) throw new Error("このブラウザのパスキーには対応していません。別のブラウザをお試しください");
+  if (typeof r.getPublicKey !== "function" || typeof r.getAuthenticatorData !== "function" || !r.getPublicKey()) throw passkeyRefused("このブラウザのパスキーには対応していません。別のブラウザをお試しください");
   creatorPasskey.set("");
   await api(register, "POST", { secret: creatorSecret, challenge, clientDataJSON: b64(r.clientDataJSON), authenticatorData: b64(r.getAuthenticatorData()), publicKey: b64(r.getPublicKey()!), algorithm: r.getPublicKeyAlgorithm() });
   // Taken on a trip's page, the page goes to the top afresh: what it holds of the trip (its id, its view and the reading of it every
@@ -562,7 +597,7 @@ const creatorPasskey = { get: () => { try { return localStorage.getItem("creator
 // Signing in is also how a creator checks again before replacing the key or handing over or deleting a trip (#748).
 async function creatorSignIn(only = "") {
   const { challenge, rpId } = await api("/v1/creators/challenge", "POST", {});
-  const credential = await navigator.credentials.get({ publicKey: { challenge: unb64(challenge), rpId, userVerification: "required", ...(only ? { allowCredentials: [{ id: unb64(only), type: "public-key" as const }] } : {}) } }) as PublicKeyCredential | null;
+  const credential = await credentialGet({ publicKey: { challenge: unb64(challenge), rpId, userVerification: "required", ...(only ? { allowCredentials: [{ id: unb64(only), type: "public-key" as const }] } : {}) } }) as PublicKeyCredential | null;
   if (!credential) throw new Error("この操作にはパスキーでの本人確認が必要です");
   const r = credential.response as AuthenticatorAssertionResponse;
   creatorPasskey.set("");
@@ -616,12 +651,12 @@ async function claimOwner() {
 async function creatorAddDevice(ownerOf?: string) {
   const link = (async () => {
     const { challenge, rpId } = await api("/v1/creators/challenge", "POST", {});
-    const credential = await navigator.credentials.get({ publicKey: { challenge: unb64(challenge), rpId, userVerification: "required" } }) as PublicKeyCredential | null;
+    const credential = await credentialGet({ publicKey: { challenge: unb64(challenge), rpId, userVerification: "required" } }) as PublicKeyCredential | null;
     if (!credential) throw new Error("この操作にはパスキーでの本人確認が必要です");
     const r = credential.response as AuthenticatorAssertionResponse;
     // The OS lists trip passkeys next to the creator's; a trip's picked by mistake is refused, so say which one to pick.
     try { return (await api("/v1/creators/enroll", "POST", { confirm: true, ...(ownerOf ? { ownerOf } : {}), challenge, id: credential.id, clientDataJSON: b64(r.clientDataJSON), authenticatorData: b64(r.authenticatorData), signature: b64(r.signature) })).url as string; }
-    catch (err) { throw (err as Error).message === "パスキーで本人確認してください" ? new Error("パスキーで本人確認できませんでした。作成者として登録したパスキーを選んでください") : err; }
+    catch (err) { throw (err as Error).message === "パスキーで本人確認してください" ? sameFailure(err, new Error("パスキーで本人確認できませんでした。作成者として登録したパスキーを選んでください")) : err; }
   })();
   try { await navigator.clipboard.write([new ClipboardItem({ "text/plain": link.then(u => new Blob([u], { type: "text/plain" })) })]); }
   catch { await link; try { await navigator.clipboard.writeText(await link); } catch { throw new Error("リンクをコピーできませんでした。もう一度押してください"); } }
@@ -681,7 +716,7 @@ async function drawView(open = true) {
 async function rekeyIfDue() {
   if (view.rekey === "auto" && view.role === "owner" && tripKey && !rekeying && !rekeyFailed) {
     rekeying = true;
-    try { await rekeyTrip(); } catch (err) { rekeyFailed = true; notice((err as Error).message, true); } finally { rekeying = false; }
+    try { await rekeyTrip(); } catch (err) { rekeyFailed = true; noteFailed("rekey-failed", err); notice((err as Error).message, true); } finally { rekeying = false; }
   }
   // After the owner invite was handed over or replaced (/recover), the new owner holding the key is asked once a page whether to
   // replace it: a person who only changed devices need not; one who gave the old device away or handed the trip over should.
@@ -732,7 +767,7 @@ async function openSealed() {
   if (!view.sealed) return;
   if (!tripKey) { view.footprints = []; locked = keyRefused ? unverifiedKey : restorable() ? restoreHint : askLink; return; }
   const t = await openCapsule(tripKey, id!, view as unknown as { spec: SealedSpec | SealedBoardSpec; document: SealedDocument | SealedBoardDocument });
-  if (!t) { view.footprints = []; locked = "旅程を開けません（旅行の鍵が合いません）"; return; }
+  if (!t) { view.footprints = []; locked = "旅程を開けません（旅行の鍵が合いません）"; noteFailed("key-open-failed"); return; }
   // The ciphertext as the host sent it, kept for a revise or an undo: a record left as it was is sent back as it came (resealTrip).
   sealedNow = { spec: view.spec as unknown as SealedSpec, document: view.document as unknown as SealedDocument };
   view.spec = t.spec; view.document = t.document; view.unreadable = t.unreadable;
@@ -819,7 +854,7 @@ async function creationHome() {
   const account = await api("/v1/account"); canCreate = account.canCreate ?? account.signedIn; localOnly = account.localOnly; creatorLabel = account.creator?.label ?? ""; const creator = account.creator as { delegated?: boolean; delegates?: Array<{ id: string; label: string; device: string; created: number }> } | null; assistKey = Boolean(account.assistKey);
   const today = new Date().toISOString().slice(0, 10);
   const unowned: Array<{ id: string; title: string; startsOn?: string; endsOn?: string; purgeAt: string }> = creatorLabel ? await api("/v1/creators/trips", "POST", {}).catch(() => []) : [];
-  app.innerHTML = `<header class="topbar"><a class="brand" href="/">旅のカプセル</a></header><main><section class="content"><span class="eyebrow">YOUR PRIVATE TRIP</span><h1>旅ごとに、<br>小さなしおりを。</h1><p>公開ページには誰の旅行も載せません。作成した旅行は、招待した人とだけ共有できます。</p>${joined().length ? `<div class="card"><h2>この端末で参加中の旅行</h2><div class="grant-list">${joined().reverse().map(t => `<div class="grant"><div><strong>${e(t.title)}</strong><small>${period(t)}</small></div><a class="button secondary" href="/c/${t.id}">開く</a></div>`).join("")}</div></div>` : ""}${!canCreate ? `<div class="card"><p>旅行のしおりは、受け取った招待リンクから開いてください。アカウント登録は不要です。</p></div><div class="card"><h2>旅行を作る方へ</h2>${passkeys ? `<p>作成者として登録済みの方は、パスキーでサインインしてください。</p><div class="admin-actions">${button("作成者としてサインイン", "creator-login", "secondary")}</div>` : '<p class="muted">このブラウザではパスキーが使えないため、作成者としてサインインできません。</p>'}</div>` : `${creatorLabel ? `<div class="card"><p>作成者: <strong>${e(creatorLabel)}</strong></p><p class="muted">作った旅行は、保存したときに、この端末をオーナーにするか、オーナーのリンクを受け取って別の端末・別の人に渡すかを選びます。</p><div class="admin-actions">${button("別の端末を追加", "creator-add-device", "quiet")}${button("サインアウト", "creator-signout", "quiet")}</div>${creator?.delegated === false ? `<hr><h3>作成権限を分ける</h3><p class="muted">旅行のオーナーに、新しい旅行を作る権利を分けられます。分けた人はさらに分けられず、作成者の権利では誰の旅行の中身も読めません。委任リンクは画面に表示せず、コピーします。</p><label>作成権限を渡す旅行の URL<input data-delegate-trip inputmode="url" placeholder="その旅行のページの URL"></label><div class="admin-actions">${button("委任リンクをコピー", "creator-delegate", "quiet")}</div>` : ""}${creator?.delegates?.length ? `<h3>分けた作成者</h3><div class="grant-list">${creator.delegates.map(d => `<div class="grant"><div><strong>${e(d.label)}</strong><small>${e(d.device)} · ${e(new Date(d.created).toLocaleDateString("ja-JP"))}</small></div>${button("失効", "creator-revoke-delegate", "quiet danger-text", `data-id="${e(d.id)}" data-title="${e(d.label)}"`)}</div>`).join("")}</div>` : ""}</div>` : ""}${unowned.length ? `<div class="card"><h2>オーナーを決めていない旅行</h2><p class="muted">保存したあと、オーナーを選ばずに閉じた旅行です。オーナーを決めるまで誰も開けません。削除予定日を過ぎると自動で消えます。「オーナーを決める」を押すと、前に受け取ったオーナーリンクは使えなくなります。</p><div class="grant-list">${unowned.map(t => `<div class="grant"><div><strong>${e(t.title)}</strong><small>${period(t)} · 削除予定 ${e(t.purgeAt.slice(0, 10))}</small></div><div>${button("オーナーを決める", "unowned-owner", "secondary", `data-id="${t.id}"`)}${button("削除", "unowned-purge", "quiet danger-text", `data-id="${t.id}" data-title="${e(t.title)}"`)}</div></div>`).join("")}</div></div>` : ""}<form data-form="create" class="card"><h2>新しい旅行を作成</h2>${localOnly ? '<p class="warning">開発用のローカル環境です。外部公開はしていません。</p>' : ""}<label>旅行のタイトル<input name="title" required maxlength="160" placeholder="週末の旅行"></label><label>行き先<input name="destination" required maxlength="160" placeholder="行き先を入力"></label><div class="form-grid"><label>初日<input name="start" type="date" required value="${today}"></label><label>最終日<input name="end" type="date" required value="${today}"></label></div><button class="primary">空のしおりを確認</button></form>${assistCard()}<div class="card"><h2>チャットで作って、貼り付ける</h2><p>「作り方をコピー」を押して、ChatGPTなどの使い慣れたアプリに貼り、旅行の希望を伝えてください。返ってきた答えを、前後の文ごとそのまま下に貼れます。</p><label>作るもの<select data-recipe-kind><option value="trip">旅のしおり</option><option value="board">共有ボード（出欠・持ち物など、日付の無いもの）</option></select></label><div class="admin-actions">${button("作り方をコピー", "copy-recipe", "secondary")}</div><label>チャットの返事<textarea data-paste rows="5" placeholder="返事をそのまま貼ってください（前後の文が混ざっていても大丈夫です）"></textarea></label><div class="admin-actions">${button("内容を確認する", "check-paste", "primary")}</div><ul class="paste-problems" hidden></ul><p class="muted">貼った内容は、確かめるためにこのサーバーへ送りますが、確認して保存するまでは残しません。本名・予約番号が混ざっていないか、取り込み前に確かめてください。</p><hr><h3>ファイルから取り込む</h3><label>旅程ファイル<input type="file" accept="application/json,.json" data-import="trip"></label></div>`}</section></main>`;
+  app.innerHTML = `<header class="topbar"><a class="brand" href="/">旅のカプセル</a></header><main><section class="content"><span class="eyebrow">YOUR PRIVATE TRIP</span><h1>旅ごとに、<br>小さなしおりを。</h1><p>公開ページには誰の旅行も載せません。作成した旅行は、招待した人とだけ共有できます。</p>${joined().length ? `<div class="card"><h2>この端末で参加中の旅行</h2><div class="grant-list">${joined().reverse().map(t => `<div class="grant"><div><strong>${e(t.title)}</strong><small>${period(t)}</small></div><a class="button secondary" href="/c/${t.id}">開く</a></div>`).join("")}</div></div>` : ""}${!canCreate ? `<div class="card"><p>旅行のしおりは、受け取った招待リンクから開いてください。アカウント登録は不要です。</p></div><div class="card"><h2>旅行を作る方へ</h2>${passkeys ? `<p>作成者として登録済みの方は、パスキーでサインインしてください。</p><div class="admin-actions">${button("作成者としてサインイン", "creator-login", "secondary")}</div>` : '<p class="muted">このブラウザではパスキーが使えないため、作成者としてサインインできません。</p>'}</div>` : `${creatorLabel ? `<div class="card"><p>作成者: <strong>${e(creatorLabel)}</strong></p><p class="muted">作った旅行は、保存したときに、この端末をオーナーにするか、オーナーのリンクを受け取って別の端末・別の人に渡すかを選びます。</p><div class="admin-actions">${button("別の端末を追加", "creator-add-device", "quiet")}${button("サインアウト", "creator-signout", "quiet")}</div>${creator?.delegated === false ? `<hr><h3>作成権限を分ける</h3><p class="muted">旅行のオーナーに、新しい旅行を作る権利を分けられます。分けた人はさらに分けられず、作成者の権利では誰の旅行の中身も読めません。委任リンクは画面に表示せず、コピーします。</p><label>作成権限を渡す旅行の URL<input data-delegate-trip inputmode="url" placeholder="その旅行のページの URL"></label><div class="admin-actions">${button("委任リンクをコピー", "creator-delegate", "quiet")}</div>` : ""}${creator?.delegates?.length ? `<h3>分けた作成者</h3><div class="grant-list">${creator.delegates.map(d => `<div class="grant"><div><strong>${e(d.label)}</strong><small>${e(d.device)} · ${e(new Date(d.created).toLocaleDateString("ja-JP"))}</small></div>${button("失効", "creator-revoke-delegate", "quiet danger-text", `data-id="${e(d.id)}" data-title="${e(d.label)}"`)}</div>`).join("")}</div>` : ""}</div>` : ""}${unowned.length ? `<div class="card"><h2>オーナーを決めていない旅行</h2><p class="muted">保存したあと、オーナーを選ばずに閉じた旅行です。オーナーを決めるまで誰も開けません。削除予定日を過ぎると自動で消えます。「オーナーを決める」を押すと、前に受け取ったオーナーリンクは使えなくなります。</p><div class="grant-list">${unowned.map(t => `<div class="grant"><div><strong>${e(t.title)}</strong><small>${period(t)} · 削除予定 ${e(t.purgeAt.slice(0, 10))}</small></div><div>${button("オーナーを決める", "unowned-owner", "secondary", `data-id="${t.id}"`)}${button("削除", "unowned-purge", "quiet danger-text", `data-id="${t.id}" data-title="${e(t.title)}"`)}</div></div>`).join("")}</div></div>` : ""}<form data-form="create" class="card"><h2>新しい旅行を作成</h2>${localOnly ? '<p class="warning">開発用のローカル環境です。外部公開はしていません。</p>' : ""}<label>旅行のタイトル<input name="title" required maxlength="160" placeholder="週末の旅行"></label><label>行き先<input name="destination" required maxlength="160" placeholder="行き先を入力"></label><div class="form-grid"><label>初日<input name="start" type="date" required value="${today}"></label><label>最終日<input name="end" type="date" required value="${today}"></label></div><button class="primary">空のしおりを確認</button></form>${assistCard()}<div class="card"><h2>チャットで作って、貼り付ける</h2><p>「作り方をコピー」を押して、ChatGPTなどの使い慣れたアプリに貼り、旅行の希望を伝えてください。返ってきた答えを、前後の文ごとそのまま下に貼れます。</p><label>作るもの<select data-recipe-kind><option value="trip">旅のしおり</option><option value="board">共有ボード（出欠・持ち物など、日付の無いもの）</option></select></label><div class="admin-actions">${button("作り方をコピー", "copy-recipe", "secondary")}</div><label>チャットの返事<textarea data-paste rows="5" placeholder="返事をそのまま貼ってください（前後の文が混ざっていても大丈夫です）"></textarea></label><div class="admin-actions">${button("内容を確認する", "check-paste", "primary")}</div><ul class="paste-problems" hidden></ul><p class="muted">貼った内容は、確かめるためにこのサーバーへ送りますが、確認して保存するまでは残しません。本名・予約番号が混ざっていないか、取り込み前に確かめてください。</p><hr><h3>ファイルから取り込む</h3><label>旅程ファイル<input type="file" accept="application/json,.json" data-import="trip"></label></div>`}</section><footer>${button("診断をコピー", "diagnostics", "quiet")}</footer></main>`;
 }
 const askLink = "この旅行を読むには鍵が要ります。オーナーから届くリンクを、このブラウザで開いてください";
 const unverifiedKey = "新しい鍵を確かめられません。オーナーが出すリンクを、このブラウザで開いてください";
@@ -1250,7 +1285,7 @@ async function uploadPhotos(files: File[]) {
   const failed: string[] = [];
   for (const [n, file] of files.entries()) {
     notice(`写真を上げています（${n + 1} / ${files.length}）`);
-    try { await uploadPhoto(file); } catch (err) { failed.push(`${file.name}: ${(err as Error).message}`); }
+    try { await uploadPhoto(file); } catch (err) { noteFailed("photo-upload-failed", err); failed.push(`${file.name}: ${(err as Error).message}`); }
   }
   render();
   notice(failed.length ? `${files.length - failed.length} 枚を上げました。上げられなかった写真 — ${failed.join(" / ")}` : `${files.length} 枚を上げました。`, failed.length > 0);
@@ -1323,7 +1358,7 @@ function render() {
   mapCamera = unmountMap?.(); unmountMap = undefined; mapData = undefined;
   if (locked || view.mustSeal) {
     document.title = "旅のカプセル";
-    app.innerHTML = `<header class="topbar"><a class="brand" href="/" aria-label="ホーム（旅のカプセル）"><span class="brand-icon">旅</span> <span class="brand-name">旅のカプセル</span></a><div class="top-actions"><a class="button quiet" href="/">ホーム</a><span class="role">${roleNames[view.role]}</span>${button("再読込", "reload", "quiet")}</div></header><main><section class="content">${view.mustSeal ? sealBanner() || `<p class="warning" data-seal="closed">共有が終わったため、この旅行は開けません</p>` : `<p class="warning" data-sealed="locked">${e(locked)}</p>`}</section><footer>${passkeys ? button(view.passkey ? "パスキーを登録し直す" : "パスキーで戻れるようにする", "passkey-register", "quiet") : ""}${button("この端末からログアウト", "signout", "quiet")}${keyStatus()}</footer></main>`;
+    app.innerHTML = `<header class="topbar"><a class="brand" href="/" aria-label="ホーム（旅のカプセル）"><span class="brand-icon">旅</span> <span class="brand-name">旅のカプセル</span></a><div class="top-actions"><a class="button quiet" href="/">ホーム</a><span class="role">${roleNames[view.role]}</span>${button("再読込", "reload", "quiet")}</div></header><main><section class="content">${view.mustSeal ? sealBanner() || `<p class="warning" data-seal="closed">共有が終わったため、この旅行は開けません</p>` : `<p class="warning" data-sealed="locked">${e(locked)}</p>`}</section><footer>${passkeys ? button(view.passkey ? "パスキーを登録し直す" : "パスキーで戻れるようにする", "passkey-register", "quiet") : ""}${button("この端末からログアウト", "signout", "quiet")}${keyStatus()}${button("診断をコピー", "diagnostics", "quiet")}</footer></main>`;
     return;
   }
   document.title = `${view.spec.title} · 旅のカプセル`;
@@ -1344,7 +1379,7 @@ function render() {
     <main>${isTrip() ? `<section class="hero"><div class="hero-copy"><span class="eyebrow">${e(trip().spec.presentation?.kicker ?? "A LITTLE GETAWAY")}</span><h1>${e(s.title)}</h1><p>${e(s.summary ?? "")}</p><div class="trip-meta"><span>${dateLabel(trip().spec.trip.startsOn)} — ${dateLabel(trip().spec.trip.endsOn)}</span><span>${e(s.timezone)}</span></div><div class="people">${(trip().spec.presentation?.travelers ?? []).map(t => `<span>${e(t.name.slice(0, 1))}</span>`).join("")}<small>${(trip().spec.presentation?.travelers ?? []).map(t => e(t.name) + (t.note ? `（${e(t.note)}）` : "")).join("・")}</small></div></div><div class="postcard" aria-hidden="true"><div class="postcard-top">POSTCARD <span>${e(trip().spec.presentation?.postcardLabel ?? trip().spec.trip.destinations[0]!)}</span></div><div class="landscape"><div class="sun"></div><div class="island one"></div><div class="island two"></div><div class="sea"></div><div class="boat">⛵</div></div><div class="postcard-bottom">${e(trip().spec.presentation?.postcardCaption ?? "旅に、出かけよう。").replace(/\n/g, "<br>")}<span>TRIP<br>CAPSULE</span></div></div></section>` : `<section class="hero board"><div class="hero-copy"><span class="eyebrow">SHARED BOARD</span><h1>${e(s.title)}</h1><p>${e(s.summary ?? "")}</p></div></section>`}
     <section class="overview">${isTrip() ? `<div><small>旅のルート</small><strong>${trip().spec.trip.destinations.map(e).join(" → ")}</strong></div>` : ""}<div><small>準備チェック</small><strong>${d.checklist.filter(c => c.done).length} / ${d.checklist.length} 完了</strong></div><div><small>まず決めたいこと</small><strong>${e(d.checklist.find(c => !c.done)?.title ?? "準備が整いました")}</strong></div></section>
     <nav class="navigation" aria-label="しおりのページ">${pages.map(m => button(m.label, "tab", m.id === tab ? "active" : "", `data-tab="${e(m.id)}" aria-current="${m.id === tab ? "page" : "false"}"`)).join("")}</nav><section class="content">${content()}</section>
-    <footer>${isTrip() ? "この旅のための、小さなしおり。" : "みんなで使う、小さなボード。"}${id ? installButton() : ""}${id && passkeys ? button(view.passkey ? "パスキーを登録し直す" : "パスキーで戻れるようにする", "passkey-register", "quiet") : ""}${id ? button("この端末からログアウト", "signout", "quiet") : ""}${keyStatus()}<span>招待された人との共有 · revision ${d.revision}</span></footer></main>`;
+    <footer>${isTrip() ? "この旅のための、小さなしおり。" : "みんなで使う、小さなボード。"}${id ? installButton() : ""}${id && passkeys ? button(view.passkey ? "パスキーを登録し直す" : "パスキーで戻れるようにする", "passkey-register", "quiet") : ""}${id ? button("この端末からログアウト", "signout", "quiet") : ""}${keyStatus()}<span>招待された人との共有 · revision ${d.revision}</span>${button("診断をコピー", "diagnostics", "quiet")}</footer></main>`;
   boundaryRows();
   void mountMap();
   void mountPlaceElement();
@@ -1617,6 +1652,11 @@ document.addEventListener("click", async event => {
       const v = { url: `${location.origin}/c/${id}?openExternalBrowser=1#k=${secret}&t=${t}` };
       modal("読めるようにするリンク", `<p>下のリンクをグループに 1 回貼ってください。まだ読めない人は、開くだけで読めるようになります。</p><label>リンク<input id="issued-link" readonly value="${e(v.url)}"></label><div class="admin-actions">${button("コピー", "copy", "primary")}</div><p class="muted">旅行に席のある人だけが受け取れます。このリンクで新しく参加することはできません。</p>`);
     }
+    if (action === "diagnostics") {
+      const list = diagnosticEntries(sessionStorage);
+      modal("診断をコピー", `<p>この画面で起きた失敗の記録です。旅行の題・中身・リンク・名前は入っていません。${list.length ? "コピーして、旅行を用意した人か運用者に送ってください。この画面からは、どこにも送りません。" : ""}</p><pre id="diagnosis">${e(diagnosis(list, process.env.CAPSULE_SRC ?? "unknown", deviceLabel(navigator.userAgent)))}</pre><div class="admin-actions">${button("コピー", "diagnostics-copy", "primary")}</div>`);
+    }
+    if (action === "diagnostics-copy") { const el = document.querySelector<HTMLElement>("#diagnosis")!; try { await navigator.clipboard.writeText(el.textContent ?? ""); notice("診断をコピーしました。"); } catch { getSelection()?.selectAllChildren(el); notice("診断を選択しました。コピーして送ってください。"); } }
     if (action === "save") saveModal();
     if (action === "copy") { const field = document.querySelector<HTMLInputElement>("#issued-link")!; try { await navigator.clipboard.writeText(field.value); notice("リンクをコピーしました。"); } catch { field.select(); notice("リンクを選択しました。コピーして保存してください。"); } }
     if (action === "join") { stopPassive(); const joined = await api("sessions", "POST", { secret: joinSecret }); remember(list => list.map(t => t.id === id ? { ...t, passkey: undefined } : t));  /* a new seat does not carry the previous seat's passkey to forget later; the row (its title, the listing of a pending join) stays */ joinSecret = ""; history.replaceState(null, "", location.pathname); if (joined.pending) return pendingScreen(joined.code); await reload(); modal("この端末を登録しました", `<p>次からは <strong>${e(location.host)}</strong> を開くと「この端末で参加中の旅行」から入れます。このページをブックマークするか、ホーム画面に追加しておくと確実です。</p>${installable() ? `<div class="admin-actions">${installButton()}</div>` : ""}<p class="muted">受け取った招待リンクも、このブラウザでなら開き直せます。ブラウザのデータ（Cookie）を消すと登録が消え、${passkeys ? "パスキーを登録していなければ" : ""}オーナーからの再招待が必要になります。</p>${passkeys ? `<div class="admin-actions">${button("Face ID / 指紋で戻れるようにする（任意）", "passkey-register", "secondary")}</div><p class="muted">Cookie を消したときに同じ席に戻れます。${view.role === "owner" ? "オーナーは、招待の発行や削除などの前の本人確認にも使います。" : view.role === "editor" ? "編集者は、招待の発行・失効の前の本人確認にも使います。" : ""}閲覧の盗み見を防ぐものではありません。</p>` : ""}`); }
@@ -1720,7 +1760,7 @@ document.addEventListener("click", async event => {
     if (action === "restore-key") try { await restoreKeyWithPasskey(); } catch (err) { passkeyError(err); }
     if (action === "creator-register") try { await creatorRegister(); } catch (err) { passkeyError(err); }
     // One message for every failure, as the host gives: a trip's passkey picked by mistake reads the same as an unknown one.
-    if (action === "creator-login") try { await creatorLogin(); } catch (err) { if ((err as Error).name === "NotAllowedError") passkeyError(err); else notice("サインインできませんでした", true); }
+    if (action === "creator-login") try { await creatorLogin(); } catch (err) { if ((err as Error).name === "NotAllowedError") passkeyError(err); else { noteFailed("passkey-failed", err); notice("サインインできませんでした", true); } }
     if (action === "claim-owner" && unclaimed) await claimOwner();
     if (action === "unowned-owner") { const trip = b.dataset.id!, { url } = await api("/v1/creators/trips", "POST", { id: trip, owner: true }); unclaimed = { id: trip, secret: new URLSearchParams(new URL(url).hash.slice(1)).get("k") ?? "", url }; chooseOwner(false); }
     // Either way the list is drawn again: a trip handed over or deleted elsewhere in the meantime leaves it.
@@ -1738,7 +1778,7 @@ document.addEventListener("click", async event => {
     if (action === "signout" && confirm(`この端末からログアウトしますか？${view.passkey ? "登録したパスキーで、この旅行の「パスキーで戻る」から戻れます。" : `パスキーを登録していないため、ログアウトすると、${view.role === "owner" ? "運用者によるオーナーリンクの出し直し（aws/recover.ts）" : "オーナーの再招待"}が要ります。`}`)) {
       await api("signout", "POST", { confirm: true }); remember(list => list.filter(t => t.id !== id)); location.href = "/";
     }
-    if (action === "rekey") { await stepUp(); const prf = checkedPrf; checkedPrf = undefined; dialog.close(); await rekeyTrip(); if (prf) await sealSeatKeys(prf).catch(() => undefined); }
+    if (action === "rekey") { await stepUp(); const prf = checkedPrf; checkedPrf = undefined; dialog.close(); try { await rekeyTrip(); } catch (err) { noteFailed("rekey-failed", err); throw err; } if (prf) await sealSeatKeys(prf).catch(() => undefined); }
     if (action === "rekey-keep") { await stepUp(); const prf = checkedPrf; checkedPrf = undefined; await api("keys", "PATCH", { type: "keep" }); dialog.close(); await reload(); if (prf) await sealSeatKeys(prf).catch(() => undefined); notice("鍵はそのままです"); }
     if (action === "approve-member") { await api("approve", "POST", { member: b.dataset.id, approve: true, confirm: true }); await manage(); }
     if (action === "reject-member" && confirm("拒否しますか？席は戻りません")) { await api("approve", "POST", { member: b.dataset.id, approve: false, confirm: true }); await manage(); }
@@ -2042,7 +2082,7 @@ async function reviseAssist() {
 // Kept with the wrapped value it came from: another tab may have put another key on the seat since.
 let assistKeyOpened: { wrapped: string; key: string } | undefined;
 const anthropic = (apiKey: string, timeout?: number) => new Anthropic({ apiKey, dangerouslyAllowBrowser: true, maxRetries: 0, ...(timeout ? { timeout } : {}) });
-const assistPrf = async () => { const prf = await prfAssertion(); if (!prf) throw new Error(noPrf); return assistSealingKey(prf, id!); };
+const assistPrf = async () => { const prf = await prfAssertion(); if (!prf) throw passkeyRefused(noPrf); return assistSealingKey(prf, id!); };
 async function wrapAssistKey(key: string) {
   const refused = "この API キーは使えません。Anthropic Console で発行した鍵を貼ってください";
   if (!/^sk-ant-/.test(key) || key.length < 20 || key.length > 256) throw new Error(refused);
@@ -2075,7 +2115,7 @@ async function sealedAssist(request: string): Promise<{ text?: string }> {
     const status = e.status, kind = (e as { error?: { error?: { type?: string } } }).error?.error?.type;
     if (status === 401 || status === 403) { assistKeyOpened = undefined; throw new Error("登録した API キーが Anthropic に拒否されました。鍵を登録し直してください"); }
     if (status === 429) throw new Error("Anthropic の利用上限に達しています。時間をおいて試してください");
-    throw new Error(assistFailed + (e instanceof Anthropic.APIConnectionError ? "（原因: Anthropic に接続できないか、時間内に答えが返りませんでした）" : status !== undefined ? `（原因: ${status}${kind ? ` ${kind}` : ""}。${String(e.message).replace(/\s+/g, " ").slice(0, 200)}）` : ""));
+    throw new Error(assistFailed + (e instanceof Anthropic.APIConnectionError ? "（原因: Anthropic に接続できないか、時間内に答えが返りませんでした）" : status !== undefined ? `（原因: ${status}${kind ? ` ${kind}` : ""}。${String((e as { error?: { error?: { message?: string } } }).error?.error?.message ?? e.message).replace(/\s+/g, " ").slice(0, 200)}）` : ""));
   }
 }
 async function checkRevise() {
@@ -2121,7 +2161,7 @@ async function boot() {
     if (enrollment) return await creatorEnrollScreen(enrollment);
     const delegation = id ? new URLSearchParams(location.hash.slice(1)).get("delegate") ?? "" : "";
     if (delegation) return await creatorEnrollScreen(delegation, id);
-    if (id) { await reload(); void autoFootprint(); } else await creationHome();
+    if (id) { joinRead = Boolean(secret); try { await reload(); } finally { joinRead = false; } void autoFootprint(); } else await creationHome();
     if (secret) history.replaceState(null, "", location.pathname);
   } catch (err) {
     // The link stays in the address bar until it is redeemed, so it can still be handed to the real browser.
@@ -2131,12 +2171,16 @@ async function boot() {
     const { status, gone } = err as { status?: number; gone?: boolean };
     if (id && ([404, 410].includes(status ?? 0) || status === 401 && gone)) await forgetTrip(id);
     if (secret && status === 401) { joinSecret = secret; joinScreen(); return void offerPassive(); }
+    // Not before this: an invite opened on a browser with no seat yet answers 401 and joins, which is no failure.
+    noteFailed("load-failed", err);
     if (id && status === 401) remember(list => list.filter(t => t.id !== id));
-    app.innerHTML = `<main class="empty"><h1>しおりを開けませんでした。</h1><p>${e((err as Error).message)}</p>${id && (err as { status?: number }).status === 401 ? `<p>30 日使わなかったか、ログアウトしたか、失効しました。${passkeys ? "パスキーを登録していれば「パスキーで戻る」、なければ" : ""}オーナーに新しい招待を頼んでください。</p>${returnByPasskey}` : "<p>共有されたリンクから開き直してください。</p>"}</main>`;
+    app.innerHTML = `<main class="empty"><h1>しおりを開けませんでした。</h1><p>${e((err as Error).message)}</p>${id && (err as { status?: number }).status === 401 ? `<p>30 日使わなかったか、ログアウトしたか、失効しました。${passkeys ? "パスキーを登録していれば「パスキーで戻る」、なければ" : ""}オーナーに新しい招待を頼んでください。</p>${returnByPasskey}` : "<p>共有されたリンクから開き直してください。</p>"}${button("診断をコピー", "diagnostics", "quiet")}</main>`;
     if (id && status === 401) void offerPassive();
   }
 }
 void boot();
+addEventListener("error", () => noteFailed("uncaught-error"));
+addEventListener("unhandledrejection", () => noteFailed("uncaught-rejection"));
 document.addEventListener("visibilitychange", () => void autoFootprint());
 // An enrollment link pasted into a tab already showing the top page changes only the fragment, as a delegation link does in a
 // tab already showing its trip.

@@ -1767,11 +1767,69 @@ async function linked() {
   const seatOf = await owner.evaluate(`(async () => (await (await vfetch("/v1/c/${capsuleId}/grants")).json()).find(g => g.role !== "owner" && g.members.length))()`) as { id: string; label: string };
   await owner.evaluate(answerYes); await manageOpen(); await owner.evaluate(`document.querySelector('#dialog [data-action="rotate"][data-id="${seatOf.id}"]').click()`);
   await owner.until(`!!document.querySelector("#issued-link")`, 30000); const rotated = await owner.evaluate(`document.querySelector("#issued-link").value`) as string; await owner.evaluate(`document.querySelector('#dialog [data-action="close"]').click()`);
-  const cContext = (await send("Target.createBrowserContext")).browserContextId as string, c = await page(390, 844, true, cContext); await c.join(rotated); await c.until(`!!document.querySelector(".timeline, .timeline-list")`, 20000); await c.close(); await dispose(cContext);
+  const cContext = (await send("Target.createBrowserContext")).browserContextId as string, c = await page(390, 844, true, cContext); await c.join(rotated); await c.until(`!!document.querySelector(".timeline, .timeline-list")`, 20000);
+  // Joining by an invite answers 401 before the seat is taken: no failure, so the diagnosis keeps none.
+  await c.evaluate(`document.querySelector('footer [data-action="diagnostics"]').click()`); await c.until(`!!document.querySelector("#diagnosis")`);
+  assert.ok((await c.evaluate(`document.querySelector("#diagnosis").textContent`) as string).endsWith("記録: なし"), "joining by an invite was kept as a failure");
+  await c.close(); await dispose(cContext);
+  // 「診断をコピー」 (src/diagnostics.ts): the copy opens, reads and copies with no request from the page, and what it holds is the failure's code
+  // only: no title, id, invite key or link secret. What a failure keeps lasts the tab: a new tab of the same browser starts with none.
+  const diagnosisOf = (p: typeof a) => p.evaluate(`document.querySelector("#diagnosis")?.textContent ?? ""`) as Promise<string>;
+  const secretsOf = (u: string) => [...new URLSearchParams(new URL(u).hash.slice(1)).values()];
+  const diagnosed: string[] = [];
+  // (a) a member's trip page: the button sits in its footer and fits 390px; opening it, reading and copying send no request.
+  await send("Browser.grantPermissions", { origin, browserContextId: aContext, permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"] });
+  await a.until(`!!document.querySelector('footer [data-action="diagnostics"]')`);
+  assert.equal(await a.evaluate(`document.documentElement.scrollWidth <= innerWidth`), true, "the trip page's footer is wider than 390px");
+  const sentBefore = a.requests().length;
+  await a.evaluate(`document.querySelector('footer [data-action="diagnostics"]').click()`); await a.until(`!!document.querySelector("#diagnosis")`);
+  const shownA = await diagnosisOf(a);
+  assert.ok(shownA.startsWith("旅のカプセル 診断\n画面の版: ") && shownA.endsWith("記録: なし"), `the diagnosis of a member's page: ${shownA}`);
+  await a.evaluate(`document.querySelector('#dialog [data-action="diagnostics-copy"]').click()`); await a.until(`(${message} ?? "") === "診断をコピーしました。"`);
+  assert.equal(await a.evaluate(`navigator.clipboard.readText()`), shownA, "the copied diagnosis is not the one on the screen");
+  assert.equal(a.requests().length, sentBefore, "opening or copying the diagnosis sent a request");
+  diagnosed.push(shownA);
+  await a.evaluate(`document.querySelector('#dialog [data-action="close"]').click()`);
+  // (b) an invite's link with another link's secret: the key does not open, the failure is kept with its code; a reload keeps it, a new tab of the browser has none.
+  const [kept1, kept2] = [await invite("participant", true), await invite("participant", true)];
+  const badLink = kept1.replace(/&t=[^&]*/, "&t=" + new URLSearchParams(new URL(kept2).hash.slice(1)).get("t")!);
+  const bContext = (await send("Target.createBrowserContext")).browserContextId as string, g = await page(390, 844, true, bContext);
+  try {
+    await g.join(badLink); await g.until(`(${message} ?? "").startsWith("このリンクでは鍵を開けません")`, 20000);
+    await g.evaluate(`document.querySelector('[data-action="diagnostics"]').click()`); await g.until(`!!document.querySelector("#diagnosis")`);
+    const shownG = await diagnosisOf(g);
+    assert.ok(shownG.includes("key-open-failed"), "the failed link left no key-open-failed in the diagnosis");
+    diagnosed.push(shownG);
+    await g.evaluate(`document.querySelector('#dialog [data-action="close"]').click()`); await g.reload();
+    await g.evaluate(`document.querySelector('[data-action="diagnostics"]').click()`); await g.until(`!!document.querySelector("#diagnosis")`);
+    assert.ok((await diagnosisOf(g)).includes("key-open-failed"), "a reload of the same tab lost the failure");
+    // (c) the top page's footer has the button too; a new tab of the browser has no failure kept.
+    const tab = await page(390, 844, true, bContext);
+    try {
+      await tab.cdp("Page.navigate", { url: `${origin}/` }); await tab.until(`!!document.querySelector('footer [data-action="diagnostics"]')`);
+      await tab.evaluate(`document.querySelector('footer [data-action="diagnostics"]').click()`); await tab.until(`!!document.querySelector("#diagnosis")`);
+      const shownC = await diagnosisOf(tab);
+      assert.ok(shownC.startsWith("旅のカプセル 診断") && shownC.endsWith("記録: なし"), `the top page's diagnosis: ${shownC}`);
+      diagnosed.push(shownC);
+    } finally { await tab.close(); }
+  } finally { await g.close(); await dispose(bContext); }
+  // (d) a trip the browser has no seat cookie for: the failure screen has the button, and the diagnosis names the status.
+  const dContext = (await send("Target.createBrowserContext")).browserContextId as string, d = await page(390, 844, true, dContext);
+  try {
+    await d.cdp("Page.navigate", { url: `${origin}/c/${capsuleId}` });
+    await d.until(`document.querySelector("main.empty h1")?.textContent === "しおりを開けませんでした。"`, 20000);
+    await d.evaluate(`document.querySelector('main.empty [data-action="diagnostics"]').click()`); await d.until(`!!document.querySelector("#diagnosis")`);
+    const shownD = await diagnosisOf(d);
+    assert.ok(shownD.includes("load-failed-401"), "the failure screen's diagnosis has no load-failed-401");
+    diagnosed.push(shownD);
+  } finally { await d.close(); await dispose(dContext); }
+  // (e) none of the diagnoses holds the trip's title or id, nor an invite's key or secret. Not printed: only that one was found.
+  const secrets = [title, capsuleId, ...secretsOf(kept1), ...secretsOf(kept2)];
+  for (const text of diagnosed) for (const secret of secrets) assert.equal(text.includes(secret), false, "a diagnosis holds a trip value");
   await b.close(); await dispose(context); await a.close(); await dispose(aContext);
   await closeTrip(false); await owner.close();
   for (const later of [false, true]) await keysWrappedByCheck(later);
-  console.log("Link verification passed: a link read the sealed trip with nothing else asked, its key sent nowhere; a seat that lost its storage read it by a link with no new seat; a seat with no key by the owner's 読めるようにするリンク from the banner at the top; a rotated invite's link read it after the key it set replacing; the next key reached a seat that took its key by a link.");
+  console.log("Link verification passed: a link read the sealed trip with nothing else asked, its key sent nowhere; a seat that lost its storage read it by a link with no new seat; a seat with no key by the owner's 読めるようにするリンク from the banner at the top; a rotated invite's link read it after the key it set replacing; the next key reached a seat that took its key by a link; the diagnosis copied from the member page, the failed link, the top page and the failure screen held only codes.");
 }
 async function passkey() {
   const { owner, authenticatorId } = await openTrip();
@@ -2418,6 +2476,17 @@ async function sealed() {
   await owner.evaluate(`(() => { document.querySelector("#dialog [data-revise-request]").value = ${JSON.stringify(assistRequest)}; document.querySelector('#dialog [data-action="revise-assist"]').click(); return true; })()`);
   await owner.until(`!document.querySelector(".revise-diff").hidden`, 30000);
   assert.deepEqual(toAnthropic.slice(assistsBefore).filter(r => r.method === "POST").map(r => r.headers.authorization), [withKey], "after a reload the key was not opened again and sent");
+  // (7) #1344: an answer cut off while the SDK reads it (1.17: a TypeError from the body is an APIConnectionError, and maxRetries 0
+  // keeps it from being sent again). The page's window.fetch is wrapped for the POST alone: it answers 200 JSON, starts it, then errors.
+  // The page says why, and the trip's request went out once (window.cutAsked); the wrap is put back after.
+  const cutMessage = "生成に失敗しました。もう一度試すか、作り方をコピーしてチャットで作ってください（原因: Anthropic に接続できないか、時間内に答えが返りませんでした）";
+  const cutHead = JSON.stringify(`{"id":"msg_cut","type":"message","role":"assistant","content":[{"type":"text","text":"\`\`\`json\n{`);
+  await owner.evaluate(`(() => { window.cutAsked = 0; window.cutRealFetch = window.fetch; window.fetch = (input, init) => { const req = input instanceof Request ? input : undefined, url = String(req ? req.url : input), method = (init?.method ?? req?.method ?? "GET").toUpperCase(); if (method !== "POST" || url !== "https://api.anthropic.com/v1/messages") return window.cutRealFetch(input, init); window.cutAsked++; let sent = false; const body = new ReadableStream({ pull(c) { if (!sent) { sent = true; c.enqueue(new TextEncoder().encode(${cutHead})); return; } c.error(new TypeError("terminated")); } }); return Promise.resolve(new Response(body, { status: 200, headers: { "content-type": "application/json" } })); }; return true; })()`);
+  await owner.evaluate(`(() => { document.querySelector("#dialog [data-revise-request]").value = ${JSON.stringify(assistRequest)}; document.querySelector('#dialog [data-action="revise-assist"]').click(); return true; })()`);
+  await owner.until(`!document.querySelector('#dialog [data-action="revise-assist"]').disabled`, 30000);
+  assert.equal(await owner.evaluate(message), cutMessage, "a cut-off answer did not say why it failed");
+  assert.equal(await owner.evaluate(`window.cutAsked`), 1, "the cut-off request was sent more than once");
+  await owner.evaluate(`(() => { window.fetch = window.cutRealFetch; delete window.cutRealFetch; return true; })()`);
   await owner.evaluate(`document.querySelector('#dialog [data-action="close"]').click()`); await owner.cdp("Fetch.disable"); paused.delete(owner.session);
   await owner.reload(); await owner.evaluate(answerYes);
   // The revises and 「ここで直す」 above spend much of the owner's requests a minute (see (j)): what follows starts in a fresh one.

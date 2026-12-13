@@ -1,0 +1,39 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  The role that reads one stack's daily stats group (/capsule-host/<StackName>/stats) and nothing else, for bun aws/stats.ts. It is
+  assumed by the one principal named at deploy time. Deployed by an administrator with admin rights in the stack's region (the
+  stats group is there); it makes no other resource.
+Parameters:
+  StackName:
+    Type: String
+    AllowedPattern: '[a-zA-Z0-9-]+'
+    # The role name adds 26 characters, and IAM allows 64.
+    MaxLength: 38
+    Description: The name of the aws/template.yaml stack whose stats group this role reads
+  TrustedPrincipalArn:
+    Type: String
+    Description: The one principal that may assume the reader role; how it gets its credentials is its own environment's concern
+Resources:
+  Reader:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'capsule-host-stats-reader-${StackName}'
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { AWS: !Ref TrustedPrincipalArn }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: stats-read
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:FilterLogEvents, logs:GetLogEvents]
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/capsule-host/${StackName}/stats:*'
+Outputs:
+  RoleArn:
+    Description: The role to assume for bun aws/stats.ts
+    Value: !GetAtt Reader.Arn

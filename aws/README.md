@@ -52,7 +52,7 @@ AssetsBucket出力で指定された非公開S3へ `dist/public/` の9ファイ�
 | `Photos` | `'0'` | `'1'` でメンバーが写真を上げられる（下の「写真の置き場」） |
 | `AssistModel` | `claude-haiku-5-5` | 作成者の API キーで生成するときのモデル（下の「作成者の API キーでの生成」） |
 | `BudgetLimitUsd` / `BudgetEmail` | `0` / 空 | アカウント全体の月額予算の通知（下の「保存・費用・残る検証」） |
-| `PermissionsBoundary` | 空 | スタックのロール（`HostRole`・`WebRole`）に付ける権限境界。使わなければ空のまま |
+| `PermissionsBoundary` | 空 | スタックのロール（`HostRole`・`WebRole`・`StatsRole`）に付ける権限境界。使わなければ空のまま |
 
 パラメータだけを変える（コードは配置し直さない）ときは、スタックが今持つパラメータの一覧から引数を作り、変更セットで更新する。変えるもの以外は `UsePreviousValue=true` で渡す（渡さなかったパラメータは既定値に戻るので、一覧は手で書かず、スタックから取る。旧テンプレートのパラメータも前の値のまま残る）。値は `"…"` で包んで渡すので、カンマ区切りの値も 1 つの値になる。
 
@@ -115,7 +115,7 @@ aws cloudformation deploy --template-file aws/edge-logs.yaml --stack-name $STACK
   --parameter-overrides DistributionArn=arn:aws:cloudfront::ACCOUNT_ID:distribution/DISTRIBUTION_ID StackName=$STACK
 ```
 
-`aws/code.yaml`・`aws/edge-logs.yaml` は CI の `sam validate` の対象に入っていない。変えたときは手で `sam validate --lint --template-file …` を通す。
+`aws/code.yaml`・`aws/edge-logs.yaml`・`aws/stats-reader.yaml` は CI の `sam validate` の対象に入っていない。変えたときは手で `sam validate --lint --template-file …` を通す。
 
 ## AWS検証
 
@@ -153,7 +153,7 @@ bun aws/verify-expiry.ts https://DISTRIBUTION.cloudfront.net FUNCTION_NAME YOUR_
 bun aws/config-check.ts STACK YOUR_PROFILE ap-northeast-1 [--budget]
 ```
 
-`/v1/*` の behavior（キャッシュポリシー・ViewerProtocolPolicy・Origin の OAC とプロトコル）、静的の既定の behavior（キャッシュポリシー・ViewerProtocolPolicy・Origin の OAC・`viewer-request` の関数）、ロググループ `Logs`・`WebLogs`・`WebLogsLocal`・`cdn`（us-east-1）の保持 90 日を、項目ごとに pass / fail で出す。`--budget` を付けると、そのスタックの `Budget`（`BudgetLimitUsd` と `BudgetEmail` を渡したスタックだけにある）の種類・期間・上限・通知も見て、無ければ `fail 予算: 未設定` を出す。終了コードは 0 = 差なし、1 = 差あり（引数が足りないときも）、2 = 読み取れなかった。ID・ARN・URL・アカウント ID は出さないので、出力はそのまま Issue に貼れる。要る権限は `cloudformation:DescribeStacks`・`cloudfront:GetDistributionConfig`・`logs:DescribeLogGroups`（2 つのリージョン）、`--budget` では加えて `cloudformation:DescribeStackResources`・`sts:GetCallerIdentity`・`budgets:ViewBudget`。配置だけに絞った権限（`cloudfront:GetDistributionConfig` や予算の読み取りが無いもの）では読めないので、これらを読める資格情報で回す。
+`/v1/*` の behavior（キャッシュポリシー・ViewerProtocolPolicy・Origin の OAC とプロトコル）、静的の既定の behavior（キャッシュポリシー・ViewerProtocolPolicy・Origin の OAC・`viewer-request` の関数）、ロググループ `Logs`・`WebLogs`・`WebLogsLocal`・`StatsLogs`・`cdn`（us-east-1）の保持 90 日を、項目ごとに pass / fail で出す。`--budget` を付けると、そのスタックの `Budget`（`BudgetLimitUsd` と `BudgetEmail` を渡したスタックだけにある）の種類・期間・上限・通知も見て、無ければ `fail 予算: 未設定` を出す。終了コードは 0 = 差なし、1 = 差あり（引数が足りないときも）、2 = 読み取れなかった。ID・ARN・URL・アカウント ID は出さないので、出力はそのまま Issue に貼れる。要る権限は `cloudformation:DescribeStacks`・`cloudfront:GetDistributionConfig`・`logs:DescribeLogGroups`（2 つのリージョン）、`--budget` では加えて `cloudformation:DescribeStackResources`・`sts:GetCallerIdentity`・`budgets:ViewBudget`。配置だけに絞った権限（`cloudfront:GetDistributionConfig` や予算の読み取りが無いもの）では読めないので、これらを読める資格情報で回す。
 
 ## 旅程発行
 
@@ -272,7 +272,7 @@ Host を廃止する（スタックを消す）のは、有効な旅行が 1 件
 | `Media`（`aws/template.yaml`） | S3（写真の暗号文） | 残る（Retain） |
 | `aws/code.yaml` のバケット | S3（Web Function の zip。バージョン付き） | 残る（Retain） |
 | `/capsule-host/<スタック名>/creator-key/*` | Parameter Store（作成者の API キー。Host が動いている間に作るもので、スタックの資源ではない） | 残る。30 日使われないキーを消す `Host` の掃除もスタックと一緒に消える |
-| `Logs`・`WebLogs`・`WebLogsLocal`（`aws/template.yaml`）、`aws/edge-logs.yaml` のロググループ | CloudWatch Logs（保持 90 日） | 消える。消えたら戻らない |
+| `Logs`・`WebLogs`・`WebLogsLocal`・`StatsLogs`・`StatsFunctionLogs`（`aws/template.yaml`）、`aws/edge-logs.yaml` のロググループ | CloudWatch Logs（保持 90 日） | 消える。消えたら戻らない |
 | ほか（関数・`HmacKey`・配信・予算など） | | 消える |
 
 順番:

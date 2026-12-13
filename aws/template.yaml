@@ -390,10 +390,60 @@ Resources:
           Subscribers: [{ SubscriptionType: EMAIL, Address: !Ref BudgetEmail }]
         - Notification: { NotificationType: FORECASTED, ComparisonOperator: GREATER_THAN, Threshold: 100, ThresholdType: PERCENTAGE }
           Subscribers: [{ SubscriptionType: EMAIL, Address: !Ref BudgetEmail }]
+  # The daily Stats function (#1332): it counts one UTC day of the logs (src/aws-stats.ts) and writes one line to StatsLogs. Its own role:
+  # the three log groups it reads, and the stats group it writes. It does not share Host's role (which reads no raw log).
+  Stats:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../dist/aws-stats/
+      Handler: index.handler
+      Runtime: nodejs24.x
+      Architectures: [arm64]
+      MemorySize: 256
+      Timeout: 300
+      EventInvokeConfig:
+        MaximumRetryAttempts: 0
+        MaximumEventAgeInSeconds: 60
+      PermissionsBoundary: !If [HasPermissionsBoundary, !Ref PermissionsBoundary, !Ref AWS::NoValue]
+      Environment:
+        Variables:
+          CAPSULE_STATS_CDN_GROUP: !Sub '/capsule-host/${AWS::StackName}/cdn'
+          CAPSULE_STATS_WEB_GROUP: !Ref WebLogs
+          CAPSULE_STATS_HOST_GROUP: !Ref Logs
+          CAPSULE_STATS_GROUP: !Ref StatsLogs
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            # Reading only: the CloudFront access logs (us-east-1), the Web Function's and the Host's groups.
+            - Effect: Allow
+              Action: ["logs:FilterLogEvents"]
+              Resource:
+                - !Sub 'arn:${AWS::Partition}:logs:us-east-1:${AWS::AccountId}:log-group:/capsule-host/${AWS::StackName}/cdn:*'
+                - !GetAtt WebLogs.Arn
+                - !GetAtt Logs.Arn
+            # Writing only the day's line, in one stream per day, to the stats group.
+            - Effect: Allow
+              Action: ["logs:CreateLogStream", "logs:PutLogEvents"]
+              Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${StatsLogs}:log-stream:*'
+      Events:
+        Daily:
+          Type: Schedule
+          Properties: { Schedule: 'cron(0 1 * * ? *)', Enabled: true }
+  StatsLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/capsule-host/${AWS::StackName}/stats'
+      RetentionInDays: 90
+  StatsFunctionLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${Stats}'
+      RetentionInDays: 90
 Outputs:
   Origin: { Value: !Sub 'https://${Cdn.DomainName}' }
   AssetsBucket: { Value: !Ref Assets }
   MediaBucket: { Value: !Ref Media }
   FunctionName: { Value: !Ref Host }
+  StatsFunctionName: { Value: !Ref Stats }
   DistributionId: { Value: !Ref Cdn }
   WebEndpoint: { Value: !Sub 'https://${WebEndpoint.DomainName}' }

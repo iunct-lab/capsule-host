@@ -10,15 +10,15 @@ await mkdir(root + "dist/aws", { recursive: true });
 await mkdir(root + "dist/public", { recursive: true });
 // The minifier drops the libraries' license comments, so every file shipped starts with every package it bundles (Bun's metafile),
 // its version and licence, and the licence text the package ships (src/notices.ts; a package that ships none names its repository).
-for (const [entry, target, outdir, naming] of [["aws-handler.ts", "node", "aws", "index.mjs"], ["aws-web.ts", "node", "aws-web", "index.mjs"], ["client.ts", "browser", "public", "app.js"], ["map.ts", "browser", "public", "map.js"]] as const) {
+for (const [entry, target, outdir, naming] of [["aws-handler.ts", "node", "aws", "index.mjs"], ["aws-web.ts", "node", "aws-web", "index.mjs"], ["aws-stats.ts", "node", "aws-stats", "index.mjs"], ["client.ts", "browser", "public", "app.js"], ["map.ts", "browser", "public", "map.js"]] as const) {
   const inputs = Object.keys((await Bun.build({ entrypoints: [root + "src/" + entry], target, metafile: true })).metafile!.inputs);
   if (entry === "map.ts") {
     const bundled = inputs.filter(i => i.includes("node_modules/")).map(packageOf);
     if (!bundled.includes("maplibre-gl") || !bundled.includes("pmtiles")) throw new Error("map.js の依存が見つかりません: " + [...new Set(bundled)].join(", "));
   }
   const result = await Bun.build({ entrypoints: [root + "src/" + entry], target, format: "esm", outdir: root + "dist/" + outdir, naming, minify: true, banner: banner(naming, root, inputs),
-    // Only the Lambda learns what it was built from; the publisher reads it back through /v1/version.
-    ...(target === "node" ? { define: { "process.env.CAPSULE_SRC": JSON.stringify(src) } } : {}) });
+    // What the bundle was built from: the Lambda answers it through /v1/version, and the page writes its first 7 characters into a diagnosis (src/client.ts).
+    define: { "process.env.CAPSULE_SRC": JSON.stringify(src) } });
   if (!result.success) throw new Error(result.logs.join("\n"));
 }
 await copyFile(root + "src/index.html", root + "dist/public/index.html");

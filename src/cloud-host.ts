@@ -96,7 +96,7 @@ type Registry = { creators: Creator[]; enrollments: Enrollment[]; spent?: Array<
 type Stage = { prefix: string; blob: string; names: string[]; done: boolean };
 // A kit refuses with its own Refused (src/kit.ts); the host's own refusals also carry a reason for the log and the seat's fate.
 class Fault extends Refused { constructor(status: number, message: string, public reason?: string, public seat?: "gone") { super(status, message); } }
-function fail(status: number, text: string): never { throw new Fault(status, text); }
+function fail(status: number, text: string, reason?: string): never { throw new Fault(status, text, reason); }
 // A seat holds the key when it holds the present generation: one left out when the key was replaced waits again (spec「5.5 旅行の鍵を替える」).
 function keyedSeat(c: Capsule, s: Session) { return s.seatKey?.generation === (c.sealed?.generation ?? 1); }
 const token = () => randomBytes(32).toString("base64url");
@@ -229,7 +229,7 @@ export class CloudHost {
     try { return JSON.parse(Buffer.concat(chunks).toString()); } catch { fail(400, "JSONが不正です"); }
   }
   // The kit of a capsule kept. One whose kind this host no longer has is not opened.
-  kit(c: { spec: Envelope }) { return kitOf(c.spec, this.kits) ?? fail(500, "この種類のカプセルは開けません"); }
+  kit(c: { spec: Envelope }) { return kitOf(c.spec, this.kits) ?? fail(500, "この種類のカプセルは開けません", "kind-unavailable"); }
   // What a creator makes when the request names no kind (the top page's trip).
   get made() { return this.kits[DEFAULT_KIND] ?? fail(404, "この種類では使えません"); }
   // A named row held until a time: free when absent or past `until`, taken by a version CAS so two requests cannot both win.
@@ -274,17 +274,17 @@ export class CloudHost {
     const now = this.clock(), id = uid(), who = this.digest(holder), deadline = now + ASSIST_DEADLINE;
     const held = [`assist:running:${who}`];
     const release = () => Promise.all(held.map(name => this.letGo(name, id)));
-    if (!await this.take(held[0]!, id, deadline)) fail(429, "前の生成が終わるまで待ってください");
+    if (!await this.take(held[0]!, id, deadline)) fail(429, "前の生成が終わるまで待ってください", "assist-running");
     try {
       await this.rate(rateKey, 2);  // after the running row, so a refused second click does not use up a turn
       let slot = false;
       for (let i = 0; i < ASSIST_SLOTS && !slot; i++) if (slot = await this.take(`assist:slot:${i}`, id, deadline)) held.push(`assist:slot:${i}`);
-      if (!slot) fail(429, "混み合っています。1分ほど待ってもう一度試してください");
+      if (!slot) fail(429, "混み合っています。1分ほど待ってもう一度試してください", "assist-busy");
       const row: AssistJob = { ...job, who, state: "running", deadline };
       const jobKey = this.digest(`assist:${id}`);
-      if ((await this.store.create(jobKey, JSON.stringify(row), deadline + 3_600_000, jobKey, now)).meta.changes !== 1) fail(500, "処理に失敗しました。再試行してください");
+      if ((await this.store.create(jobKey, JSON.stringify(row), deadline + 3_600_000, jobKey, now)).meta.changes !== 1) fail(500, "処理に失敗しました。再試行してください", "store-write");
       try { await (this.env.ASSIST?.dispatch ?? (async (id: string) => { this.runAssist(id).catch(() => {}); }))(id); }
-      catch { await this.finishAssist(id, { state: "failed", message: ASSIST_FAILED }); await release(); fail(502, ASSIST_FAILED); }
+      catch { await this.finishAssist(id, { state: "failed", message: ASSIST_FAILED }); await release(); fail(502, ASSIST_FAILED, "assist-dispatch"); }
     } catch (e) { await release(); throw e; }
     return id;
   }
@@ -311,7 +311,7 @@ export class CloudHost {
     } catch (e) {
       const status = (e as { status?: number }).status, kind = (e as { error?: { error?: { type?: string } } }).error?.error?.type;
       // What Anthropic said is for the one whose key it was: its status and type go to the log, its sentence only to them.
-      const said = e instanceof Anthropic.APIError && status !== undefined && ![401, 403, 429].includes(status) ? `（原因: ${status}${kind ? ` ${kind}` : ""}。${String(e.message).replace(/\s+/g, " ").slice(0, 200)}）` : "";
+      const said = e instanceof Anthropic.APIError && status !== undefined && ![401, 403, 429].includes(status) ? `（原因: ${status}${kind ? ` ${kind}` : ""}。${String((e as { error?: { error?: { message?: string } } }).error?.error?.message ?? e.message).replace(/\s+/g, " ").slice(0, 200)}）` : "";
       const unreached = e instanceof Anthropic.APIConnectionError ? "（原因: Anthropic に接続できないか、時間内に答えが返りませんでした）" : "";
       if (status !== undefined) try { this.log({ action: "assist", method: "RUN", status, reason: `anthropic:${kind ?? "error"}`.slice(0, 64), ip: "-" }); } catch { /* the log is best effort */ }
       await this.finishAssist(id, { state: "failed", message: status === 401 || status === 403 ? "登録した API キーが Anthropic に拒否されました。鍵を登録し直してください" : status === 429 ? "Anthropic の利用上限に達しています。時間をおいて試してください" : ASSIST_FAILED + said + unreached });
@@ -391,7 +391,7 @@ export class CloudHost {
   // The list can only grow for as long as a challenge lives, so a saturated capsule refuses new ceremonies instead.
   record(c: { spent?: Capsule["spent"] }, used: { digest: string; expires: number }) {
     const kept = this.spent(c);
-    if (kept.length >= PASSKEY_CEREMONIES) fail(429, "操作が多すぎます。1分後に再試行してください");
+    if (kept.length >= PASSKEY_CEREMONIES) fail(429, "操作が多すぎます。1分後に再試行してください", "passkey-ceremonies");
     c.spent = [...kept, used];
   }
   // Read without writing: the row is created by the first enrollment, so a sign-in attempt on an empty host stores nothing.
@@ -524,7 +524,7 @@ export class CloudHost {
           // A delegation link: for one trip's owner, who becomes a creator of their own. A delegated creator cannot hand it on.
           if (v.ownerOf) {
             if (creator.delegatedBy) fail(403, "作成権限を分けられるのは、もとの作成者だけです");
-            if (reg.enrollments.filter(e => e.by === creator.id).length >= DEVICE_ENROLLMENTS) fail(429, "有効な登録リンクが多すぎます。1日後に再試行してください");
+            if (reg.enrollments.filter(e => e.by === creator.id).length >= DEVICE_ENROLLMENTS) fail(429, "有効な登録リンクが多すぎます。1日後に再試行してください", "enrollments");
             const secret = token(), expires = now + ENROLL_WINDOW;
             reg.enrollments.push({ digest: this.digest(secret), creatorId: null, ownerOf: v.ownerOf, by: creator.id, label: `${creator.label} の委任`, expires });
             response = Response.json({ url: `${this.env.CAPSULE_ORIGIN}/c/${v.ownerOf}#delegate=${secret}`, expires }, { status: 201 });
@@ -533,7 +533,7 @@ export class CloudHost {
           }
         }
         // Delegation links are counted per creator above, never against the IAM publisher's.
-        if (reg.enrollments.filter(e => creator ? e.creatorId === creator.id : !e.creatorId && !e.by).length >= (creator ? DEVICE_ENROLLMENTS : ENROLLMENTS)) fail(429, "有効な登録リンクが多すぎます。1日後に再試行してください");
+        if (reg.enrollments.filter(e => creator ? e.creatorId === creator.id : !e.creatorId && !e.by).length >= (creator ? DEVICE_ENROLLMENTS : ENROLLMENTS)) fail(429, "有効な登録リンクが多すぎます。1日後に再試行してください", "enrollments");
         const secret = token(), expires = now + ENROLL_WINDOW;
         reg.enrollments.push({ digest: this.digest(secret), creatorId: creator?.id ?? null, label: creator?.label ?? label!, expires });
         response = Response.json({ url: `${this.env.CAPSULE_ORIGIN}/#creator=${secret}`, expires }, { status: 201 });
@@ -643,7 +643,7 @@ export class CloudHost {
     // /v1/ (after /v1/c/<id>/ for a capsule); the view itself (GET /v1/c/<id>) has none and cannot be stopped. An IAM publisher
     // invoke goes through this route too, so it stops the same way.
     const stopName = /^\/v1\/(?:c\/[a-f0-9]{32}\/?)?([^/]*)/.exec(url.pathname)?.[1];
-    if (stopName && this.env.CAPSULE_DISABLED_ACTIONS?.split(",").filter(Boolean).includes(stopName)) fail(503, "この操作は一時的に停止しています。時間をおいて再試行してください");
+    if (stopName && this.env.CAPSULE_DISABLED_ACTIONS?.split(",").filter(Boolean).includes(stopName)) fail(503, "この操作は一時的に停止しています。時間をおいて再試行してください", "action-stopped");
     // The install manifest of a trip's page (#1195): made from the shape of the id alone, so a request with no cookie learns nothing of
     // whether the trip exists, and the store is not read. A page of a trip has no name the Host can read, so the manifest names none.
     // It answers before the count per address, because counting writes the store (#1253).
@@ -671,7 +671,7 @@ export class CloudHost {
         if (signed) this.recentCreator(signed);
         await this.rate(`key:${keyHolder}`, 5);
         let accepted: boolean;
-        try { accepted = await (this.env.VERIFY_KEY ?? anthropicAccepts)(v.key); } catch { fail(502, "Anthropic に接続できませんでした。時間をおいて再試行してください"); }
+        try { accepted = await (this.env.VERIFY_KEY ?? anthropicAccepts)(v.key); } catch { fail(502, "Anthropic に接続できませんでした。時間をおいて再試行してください", "anthropic-unreached"); }
         if (!accepted) fail(400, "この API キーは使えません。Anthropic Console で発行した鍵を貼ってください");
         // The creator may have been revoked while Anthropic was answering: a key is not put back after the revocation took it.
         if (creator && !this.creatorOf(req, (await this.registry()).reg)?.creator) fail(401, "作成者としてサインインしてください");
@@ -761,7 +761,7 @@ export class CloudHost {
         const existing = b.operationId ? await this.store.get(this.digest(id)) : null;
         if (!existing) {
           if (!identity) try { await this.unowned(creator!.id, ids => ids.filter(x => x !== id)); } catch { /* bounded by the list's 20 */ }
-          fail(429, "同時に保持できる旅行は10件までです");
+          fail(429, "同時に保持できる旅行は10件までです", "trips-held");
         }
         if (!existing.payload || existing.purge_at <= now) fail(410, "この操作IDで発行した旅行は削除されています");
         const prior = JSON.parse(existing.payload) as Capsule;
@@ -868,7 +868,7 @@ export class CloudHost {
         const reviser = () => { if (!editor) fail(403, "オーナー・編集者のみ操作できます"); return role !== "owner"; };
         // Every member reads every photo's record; which seat uploaded it is told only as whether it was this one.
         const shown = () => (c.media ?? []).map(({ contributor, blob, ...p }) => ({ ...p, mine: contributor === member.id }));
-        const media = () => this.env.MEDIA ?? fail(503, "写真の保存先がありません");
+        const media = () => this.env.MEDIA ?? fail(503, "写真の保存先がありません", "media-unavailable");
         // Until the owner approves, nothing but the code that member shows the owner is given out.
         if (member.pending) { if (action === "" && req.method === "GET") return Response.json({ error: "オーナーの承認待ちです。画面のコードをオーナーに伝えてください", pending: true, code: member.code }, { status: 403 }); fail(403, "オーナーの承認待ちです"); }
         if (action === "theme.css" && req.method === "GET") return new Response(`:root{--accent:${kit.accent(c.spec)}}`, { headers: { "Content-Type": "text/css" } });
@@ -1118,7 +1118,7 @@ export class CloudHost {
             if (list.length >= FOOTPRINTS) fail(400, `足あとは1旅行${FOOTPRINTS}件までです`);
             // Measured from the seat's last point that is kept: removing one leaves the seat free to leave another at once.
             const last = list.filter(p => p.seat === member.id).at(-1);
-            if (last && this.clock() - +new Date(last.at) < FOOTPRINT_EVERY) fail(429, "足あとは1分に1回までです");
+            if (last && this.clock() - +new Date(last.at) < FOOTPRINT_EVERY) fail(429, "足あとは1分に1回までです", "footprint-interval");
             const at = new Date(this.clock()).toISOString(), auto = op.auto && { auto: true as const };
             if (list.some(p => p.id === op.id)) fail(400, "足あとを確認してください");
             c.footprints = [...list, { id: op.id, seat: member.id, by: op.by, at, point: op.point, ...auto }];

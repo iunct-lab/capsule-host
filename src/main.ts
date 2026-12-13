@@ -16,7 +16,7 @@ const port = Number(process.env.CAPSULE_PORT ?? 47840);
 const origin = process.env.CAPSULE_ORIGIN ?? `http://localhost:${port}`;
 const local = isLoopback(origin);
 if (local && hostname !== "127.0.0.1" && hostname !== "::1") throw new Error("ローカルプレビューはループバックでのみ起動できます");
-const build = await Bun.build({ entrypoints: [`${root}/src/client.ts`], target: "browser", minify: true });
+const build = await Bun.build({ entrypoints: [`${root}/src/client.ts`], target: "browser", minify: true, define: { "process.env.CAPSULE_SRC": JSON.stringify("local") } });
 if (!build.success) throw new Error(build.logs.join("\n"));
 // The footprint map's parts, apart from app.js as on AWS (aws/build.ts).
 const mapBuild = await Bun.build({ entrypoints: [`${root}/src/map.ts`], target: "browser", format: "esm", minify: true });

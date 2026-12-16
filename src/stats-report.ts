@@ -24,6 +24,12 @@ const classes = (c: Classes) => `2xx ${c["2xx"]} / 3xx ${c["3xx"]} / 4xx ${c["4x
 const byCount = <T>(entries: Array<[string, T]>, count: (v: T) => number) =>
   entries.sort((a, b) => count(b[1]) - count(a[1]) || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
 
+// The days `aws/stats.ts` prints: the last `list` days (ending yesterday, UTC), and today after them only when the stats group already
+// holds today's line (verify counts today; a day without its line is not shown, as it is written the day after).
+export function daysToPrint(stats: Map<string, DayStats>, list: string[], today: string): string[] {
+  return stats.has(today) ? [...list, today] : list;
+}
+
 // One block per day in `days` (given in the order to print). A day with no stats is one line.
 export function report(stats: Map<string, DayStats>, days: string[]): string[] {
   const lines: string[] = [];

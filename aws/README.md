@@ -117,6 +117,21 @@ aws cloudformation deploy --template-file aws/edge-logs.yaml --stack-name $STACK
 
 `aws/code.yaml`・`aws/edge-logs.yaml`・`aws/stats-reader.yaml` は CI の `sam validate` の対象に入っていない。変えたときは手で `sam validate --lint --template-file …` を通す。
 
+### 集計を読む権限（`aws/stats-reader.yaml`）
+
+日ごとの集計（`aws/template.yaml` の `Stats` 関数が毎日 01:00 UTC に前日（UTC）ぶんを 1 行書く `/capsule-host/<スタック名>/stats`）を読む権限は、このロールだけが持つ。持つのは集計のログ群の `logs:FilterLogEvents` と `logs:GetLogEvents` だけで、生ログ（配信ログ・Host のログ）・関数・テーブル・バケットは読めない。ロール名は `capsule-host-stats-reader-<スタック名>`。配置は管理者の権限で 1 回、スタックと同じリージョンで（ロールに名前を付けるので `CAPABILITY_NAMED_IAM`）。信頼するのは `TrustedPrincipalArn` の principal 1 つだけ。その principal の資格情報の持ち方は、その環境の事情に任せる:
+
+```sh
+aws cloudformation deploy --template-file aws/stats-reader.yaml --stack-name $STACK-stats-reader --capabilities CAPABILITY_NAMED_IAM --region ap-northeast-1 --profile YOUR_ADMIN_PROFILE \
+  --parameter-overrides StackName=$STACK TrustedPrincipalArn=<信頼する principal の ARN>
+```
+
+- 集計の関数 `Stats` は配信ログのスタック（`$STACK-edge-logs`）が無いと `cdn` の群を読めず、集計の行が出ない（`集計なし`）。配信ログを先に配置する
+- principal の側に `sts:AssumeRole` の許可が要ることがある。要るかどうかはその環境で確かめ、要れば principal の IaC や設定で足す
+- 配置のあとに確かめるのは、このロールで `bun aws/stats.ts <スタック名> <プロファイル>` が今日までの行を読めることと、同じ資格情報で `/capsule-host/<スタック名>/web` の `logs filter-log-events` が `AccessDeniedException` になること
+- 読み方: `bun aws/stats.ts <スタック名> <プロファイル> [リージョン] [--days N]`（既定は昨日（UTC）までの 7 日。今日の行は、あるときだけ出す）。日ごとに、要求の数と status の区分（2xx〜5xx）、操作ごとの数（`view` は旅行のページ、`static` は `/v1/` の外、一覧に無いものは `other`）、拒否の理由の符号ごとの数（一覧に無い理由は `other`）、`errors`・`sweepFailed`・`assistFailed`、処理時間の中央値と 95 パーセンタイルを出す。行の無い日は `集計なし`（集計の関数が落ちた日）。見るのは、5xx と `errors` が 0 でない日、`sweepFailed`・`assistFailed` が続く日、`rate:*` の急な増え、95 パーセンタイルの伸び
+- `aws/stats-reader.yaml` を変えたら `sam validate --lint --template-file aws/stats-reader.yaml` を手で通す（上の注）
+
 ## AWS検証
 
 配置・更新のたびに、架空カプセルを発行→検証→purgeする。リンクやCookieは表示しない。
@@ -133,7 +148,7 @@ bun aws/verify.ts https://DISTRIBUTION.cloudfront.net FUNCTION_NAME YOUR_PROFILE
 
 作成者まわりは、パスキーを作れないので実際の登録はしない。未サインインで `/v1/recipe`・`/v1/check`・`/v1/publish` が401、作成者のchallengeがCloudFront越しに出ること、使えない登録リンクを添えたchallengeが401（パスキーを作る前に止まる）、でたらめな登録・サインインが401、公開HTTPからの `enroll`・`list`・`revoke` が401、作成者のCookie無しの委任リンクの要求・旅行の下での委任リンクの引換・分けた作成者の失効が401、旅行のparticipant・viewerの席での委任リンクの引換が403（ownerの席はリンクの確かめに進んで401）、IAMからの `list` が200であることを見る（成功行の `creator endpoints`）。パスキーでの登録から保存までの流れは実機で確かめる。
 
-スタック出力 `WebEndpoint`（Web Function の直のURL）を読み、CloudFrontを迂回した署名なしの直接アクセスが403になることを毎回確認する（成功の行は `function URL direct 403 (always)`）（出力が無いスタックでは止まる。`cloudformation:DescribeStacks` が要る）。あわせて、`/v1/*` の応答に `Access-Control-Allow-Origin` が無いこと、`OPTIONS` が2xxでないこと、別カプセルへ付け替えたCookieが401になること、viewer / editor が owner 専用の操作で403になることも確かめる。ログ（配信ログと Host の拒否の行。`logs:FilterLogEvents` を 2 つのログ群に使い、`cdn` は us-east-1）を読み、Cookie の値・招待 secret・`#k=`・題名が無いことと、接続元の IP が閲覧者の IP であることも見る（ログは作ってから見えるまで数分かかるので 10 分まで待つ）。席の引換は `ClaimCountries`（既定JP）の国からだけ通るので、検証もその国から実行する。国外から運用する場合は `--parameter-overrides ClaimCountries=JP,US` のように指定し、空文字で制限を外す。
+スタック出力 `WebEndpoint`（Web Function の直のURL）を読み、CloudFrontを迂回した署名なしの直接アクセスが403になることを毎回確認する（成功の行は `function URL direct 403 (always)`）（出力が無いスタックでは止まる。`cloudformation:DescribeStacks` が要る）。あわせて、`/v1/*` の応答に `Access-Control-Allow-Origin` が無いこと、`OPTIONS` が2xxでないこと、別カプセルへ付け替えたCookieが401になること、viewer / editor が owner 専用の操作で403になることも確かめる。ログ（配信ログと Host の拒否の行。`logs:FilterLogEvents` を 2 つのログ群に使い、`cdn` は us-east-1）を読み、Cookie の値・招待 secret・`#k=`・題名が無いことと、接続元の IP が閲覧者の IP であることも見る（ログは作ってから見えるまで数分かかるので 10 分まで待つ）。続けて集計の場面: 集計の関数 `Stats`（スタックの出力 `StatsFunctionName`。無いスタックでは止まる）を、この実行が跨いだ UTC の日ごとに呼び、`/capsule-host/<スタック名>/stats` のその日の行を読む。拒否（`footprint-interval`）・`sessions` の 4xx・2xx が 1 件以上あり、行に id・閲覧者の IP・秘密・題名が無いことを見る（成功の行は `stats: counted, no id or address`）。席の引換は `ClaimCountries`（既定JP）の国からだけ通るので、検証もその国から実行する。国外から運用する場合は `--parameter-overrides ClaimCountries=JP,US` のように指定し、空文字で制限を外す。
 
 期限到達そのものは別スクリプトで確かめる。6分後が期限の架空カプセルを発行し、招待の期限切れ（401）、期限後のアクセス（410）、sweepによるpayloadチャンクの消滅を時刻つきで記録する。**架空データだけの検証用のスタックでだけ実行する。実旅行のあるスタックでは実行しない**（架空カプセルを発行し、チャンク件数をテーブル全体で数えるため）。テーブル名は `aws cloudformation describe-stack-resources` の出力を正とする（スタック出力には無い）。
 
@@ -229,7 +244,7 @@ DynamoDBは従量、カプセル1.9MBまで。JSONを128KiB以下のバイナリ
 
 期限アクセス拒否はリクエスト時、物理削除は5分周期。TTLはレート制限と削除済みメタデータの後処理だけ。期限索引は結果整合なので削除反映の遅れがあり得る。DynamoDBのバックアップ（PITR・オンデマンド）は使わない（下の「バックアップ方針」）。Secrets Manager 1件（HMAC鍵）、ログ、S3、CloudFront等も課金対象。`/v1/*` は Web Function で 100 req/s・環境 2、Event Function は同時実行 5 を設定しているが、月額上限保証ではない（下の「レート制限とスロットル」）。
 
-ログはどれも保持 90 日（配信ログ `/capsule-host/<スタック名>/cdn` は us-east-1、Host の拒否の行 `/capsule-host/<スタック名>/web` と `web.local`、`/aws/lambda/<関数名>`）。何が残り、何を残さないかは仕様書の「5.7 ログに残るもの」。保存と取り込みは月 0.1 USD 未満の見積もり（単価からの計算）で、Logs Insights の検索は走査した量に課金される。
+ログはどれも保持 90 日（配信ログ `/capsule-host/<スタック名>/cdn` は us-east-1、Host の拒否の行 `/capsule-host/<スタック名>/web` と `web.local`、日ごとの集計 `/capsule-host/<スタック名>/stats`、`/aws/lambda/<関数名>`）。何が残り、何を残さないかは仕様書の「5.7 ログに残るもの」。保存と取り込みは月 0.1 USD 未満の見積もり（単価からの計算）で、Logs Insights の検索は走査した量に課金される。
 
 ### レート制限とスロットル
 
@@ -282,7 +297,7 @@ Host を廃止する（スタックを消す）のは、有効な旅行が 1 件
 3. 旅行を終わらせる。削除予定を待つか、owner が完全削除する。Export が済んだと owner が答えた旅行だけ、`bun aws/capsules.ts terminate …`（取り消せない）で終わらせてよい。1 に戻り、終了コード 0 を見る
 4. 物理削除が済むのを待つ。owner の完全削除と `terminate` は旅程と写真をその場で消す。削除予定を迎えた旅行は、`check-decommission` はもう数えないが、旅程と写真を実際に消すのは 5 分ごとの sweep で、`Media` を消せなければ行を残して次の sweep でやり直す。1 で終了コード 0 を見た時刻から 5 分より長く待ち、その間の Host のログ（`/aws/lambda/<関数名>`）に sweep の失敗（`"reason":"sweep:media"` の行か、DynamoDB の失敗などで呼び出しそのものが落ちたエラー）が無いことを確かめる。あれば、失敗の無い 5 分を待ち直す
 5. ログを残すなら書き出す。ロググループは次の 6 で消える（直近 90 日の侵害確認の証跡も）。残すなら先に `aws logs create-export-task` で S3 に書き出す。書き出し先はロググループと同じリージョンのバケット（配信ログの `/capsule-host/<スタック名>/cdn` は us-east-1）で、CloudWatch Logs が書けるバケットポリシーが要る
-6. スタックを消す。`$STACK-edge-logs`（us-east-1。配信を指しているので先）→ `$STACK` → `$STACK-code`
+6. スタックを消す。`$STACK-edge-logs`（us-east-1。配信を指しているので先）→ `$STACK-stats-reader`（集計を読む権限のロール）→ `$STACK` → `$STACK-code`
 7. 残ったものを手で消す。上の表の「残る」5 つを、中身を確かめてから消す（`Media` は旅行の削除のたびに prefix ごと消えるので空のはず。`Data` は有効な旅行の行が無いはず。`aws/code.yaml` のバケットはバージョン付きなので、古い版も全部消してからバケットを消す。Parameter Store は `aws ssm get-parameters-by-path --path /capsule-host/<スタック名>/creator-key` で見て消す）。`Data`・`Media`・`Assets` の中身は下の `aws/remnants.ts` で数えて確かめ、消した後にもう一度走らせて終了コード 0 を見る
 
 消す仕組みを自動にはしない（消すのは手で、確かめてから）。

@@ -1,8 +1,8 @@
-import { latestPerDay, report } from "../src/stats-report";
+import { daysToPrint, latestPerDay, report } from "../src/stats-report";
 import { assertNoSecrets } from "../src/aws-remnants";
 
 // Prints the daily stats of one stack (the Stats function's lines in /capsule-host/<stack>/stats, #1332), one block per UTC day,
-// ending yesterday (the day's line is written the day after). Read only (filter-log-events): nothing is changed. The profile must
+// ending yesterday (the day's line is written the day after), and today too when its line is already there (#1334: verify counts today). Read only (filter-log-events): nothing is changed. The profile must
 // be able to read the group: aws/stats-reader.yaml makes the role that can and nothing else.
 // Exit 0 = printed, 1 = wrong arguments, 2 = could not read (the reason is not printed, see the message).
 const args = process.argv.slice(2);
@@ -16,7 +16,8 @@ if (!stack || !profile || !Number.isInteger(days) || days < 1) {
 
 const DAY_MS = 86_400_000;
 const utcDay = (at: number) => new Date(at).toISOString().slice(0, 10);
-const today = Date.parse(`${utcDay(Date.now())}T00:00:00Z`);
+const todayDay = utcDay(Date.now());
+const today = Date.parse(`${todayDay}T00:00:00Z`);
 // The last `days` days, oldest first, ending yesterday (UTC).
 const list = Array.from({ length: days }, (_, i) => utcDay(today - (days - i) * DAY_MS));
 
@@ -41,7 +42,8 @@ async function messages() {
 
 let lines: string[];
 try {
-  lines = report(latestPerDay(await messages()), list);
+  const stats = latestPerDay(await messages());
+  lines = report(stats, daysToPrint(stats, list, todayDay));
   assertNoSecrets(lines);
 } catch {
   console.error("集計を読めませんでした。プロファイルの権限を確認してください");

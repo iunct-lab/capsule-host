@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { randomBytes, randomInt } from "node:crypto";
 import { invoke } from "./invoke";
+import type { DayStats } from "../src/log-stats";
+import { latestPerDay } from "../src/stats-report";
 import { challengeOf, fakeAuthenticator, handKey, refusals, sealedRequests, testTrip, type CapsuleRequest } from "../src/test-fixture";
 import { regionsOf } from "../src/mapdata";
 import { newLinkSecret, openLinkKey, sealLinkKey, openName, openPoint, sealName, sealPoint, openTrip, openCapsule, resealTrip, sealOperation, sealMove, newSeatKeys, newTripKey, seatPublic, signEdge, unwrapSeatSecret, unwrapTripKey, wrapSeatSecret, wrapTripKey, acceptRekey, openField, sealField, sealPhoto, openPhotoImage, reachableSeats, resealAll, signRekey, type SeatKeys } from "../src/trip-keys";
@@ -81,6 +83,8 @@ const stackName = await cli("lambda", "get-function", "--function-name", functio
 if (!stackName) throw new Error("この関数は CloudFormation のスタックに属していません");
 const webEndpoint = await cli("cloudformation", "describe-stacks", "--stack-name", stackName, "--query", "Stacks[0].Outputs[?OutputKey=='WebEndpoint'].OutputValue | [0]") as string | null;
 if (!webEndpoint) throw new Error("スタック出力 WebEndpoint がありません。aws/template.yaml を配置してください");
+const statsFunction = await cli("cloudformation", "describe-stacks", "--stack-name", stackName, "--query", "Stacks[0].Outputs[?OutputKey=='StatsFunctionName'].OutputValue | [0]") as string | null;
+if (!statsFunction) throw new Error("スタック出力 StatsFunctionName がありません。aws/template.yaml（集計の関数 Stats）を配置してください");
 // Photos are off unless the stack's Photos parameter is 1: then the host says so and refuses; with it on, the photo scenes run.
 const photosOn = await cli("lambda", "get-function-configuration", "--function-name", functionName, "--query", "Environment.Variables.CAPSULE_PHOTOS") === "1";
 console.log(photosOn ? "Photos: on" : "Photos: off (the default; the photo scenes check only that the host refuses)");
@@ -865,6 +869,30 @@ try {
   })();
   assert.ok(edge !== true, "the access log holds a CloudFront edge's address, not the viewer's");
   console.log(`access log address: ${edge === undefined ? "unknown" : "not an edge (viewer)"}`);
+  // The daily stats (#1334): the Stats function counts each UTC day this run spanned from the same logs, and the day's line must count
+  // this run's refusal, 4xx and 2xx, and hold no capsule id, viewer address, secret or title (src/aws-stats.ts, src/log-stats.ts).
+  const utcDay = (at: number) => new Date(at).toISOString().slice(0, 10);
+  const statsDays = [...new Set([utcDay(started), utcDay(Date.now())])];
+  for (const day of statsDays) await invoke(statsFunction, profile, region, { payload: { day } });
+  // PutLogEvents answers before the line can be read back: a few short reads, not a new wait for the schedule.
+  let statsByDay = new Map<string, DayStats>();
+  for (let tries = 0; tries < 5 && !statsDays.every(day => statsByDay.has(day)); tries++) {
+    if (tries) await new Promise(r => setTimeout(r, 3000));
+    statsByDay = latestPerDay(await logLines(`/capsule-host/${stackName}/stats`));
+  }
+  const dayStats = statsDays.map(day => statsByDay.get(day));
+  assert.ok(dayStats.every((s): s is DayStats => s !== undefined), "the stats group has no line for a day this run counted");
+  const counted = (pick: (s: DayStats) => number) => (dayStats as DayStats[]).reduce((n, s) => n + pick(s), 0);
+  assert.ok(counted(s => s.refused["footprint-interval"] ?? 0) >= 1, "the day's stats count no footprint-interval refusal");
+  assert.ok(counted(s => s.actions.sessions?.["4xx"] ?? 0) >= 1, "the day's stats count no 4xx on sessions");
+  assert.ok(counted(s => s.status["2xx"]) >= 1, "the day's stats count no 2xx");
+  const viewerIp = String((lines.login as Record<string, unknown>).ip);
+  for (const s of dayStats as DayStats[]) {
+    const text = JSON.stringify(s);
+    assert.ok(!text.includes(capsuleId) && !text.includes(viewerIp) && !text.includes(title), "the stats line holds an id, an address or the title");
+    for (const secret of secrets) assert.ok(secret.length < 12 || !text.includes(secret.slice(0, 12)), "a capsule secret is in the stats line");
+  }
+  console.log("stats: counted, no id or address");
   console.log("AWS verification passed, on trips sealed by their owners right after claiming the seat: a member's role changed where it sits by the owner alone, the boards of docs/examples/, the first seal (409 画面を更新してください without ui=2 and 409 オーナーがこの旅行を暗号化するまで開けません for an invite, an edit and a footprint before the seal, opened back the same, listed as sealed), the trip key replaced after a member's revocation (every ciphertext of the next generation in the stored payload, the remaining member reading it, the revoked member's old key not opening it), the new owner asked after recover and keeping the key, a trip sealed under the owner's trip key (opened back the same, a participant's sealed post taken and item refused, theme.css and the operator's list as before, export 404, purged without a title), function URL direct 403 (always), generation and key registration closed without a creator, no CORS, OPTIONS refused, a cookie moved to another capsule refused, viewer/editor owner-only actions refused; CloudFront's access log and the Host's refused lines (401 / 403 / 429 with IP, path and status; no cookie, invite secret, #k= or title), owner approval, assets (app.js carrying its packages' notices), IAM-only publish, idempotent publish (a fresh owner link while the seat is free), edge-only API, seat binding, per-member revoke (its 401 saying the seat is gone, a signed-out copy's not), permissions, the owner's history of invites (not the editor's), an editor's own viewer invites (another role refused, issued, listed, named in the owner's list, revoked by it and not by a viewer), Origin, revision conflicts, no export, export.md or export.html on the host (404: the browser makes them), owner recovery, passkey endpoints, paste endpoints closed without a creator, creator endpoints (a delegation link closed without a creator, taken under the trip by its owner seat alone), the build read by the publisher only, operator list and terminate (IAM only, no title, 410 after), no revise text or check on the host (404: the browser revises a sealed trip), reordering a day (the host's time a placeholder, the end carried along; an item without a time given one), an item dropped by the owner (a participant 403, an unknown id 404), an item's end (saved, refused before its start), an item added after another (placed there, its time fitted; another day refused), the 準備 list and 費用メモ changed by the owner (not by a participant), a participant's 候補 rewritten and removed by the owner (not by the participant), a passkey check before the owner's important actions (428 on the cookie alone; reading and editing not asked), no passkey swapped in on the cookie alone, a member signing out (a copy of the cookie refused), creator sign-out closed without a cookie, trip keys put by the owner's browser (wrapped only; not in the table's stored payloads on dev; a participant refused), trip key handed over by confirmation codes (wrapped only), a member's own entry sealed as the screen seals it and read back by that member only (not in the owner's trip; on dev, not in the table's stored payloads either), the page's Permissions-Policy (the position open, the camera and microphone closed), the page files compressed (br / gzip), the footprint map's parts and both map files by range (206), a footprint left by a participant and an automatic one by the owner, read by the owner (no revision moved; the automatic one marked), refused to a viewer, who reads both after the participant's seat was revoked.");
 } catch (err) {
   console.error(refusedByHost.report());   // before the cleanup below, whose own refusals would push out the ones that failed the run

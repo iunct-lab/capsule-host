@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test";
 import { readFileSync } from "node:fs";
-import { latestPerDay, report } from "./stats-report";
+import { daysToPrint, latestPerDay, report } from "./stats-report";
 import type { DayStats } from "./log-stats";
 
 const reader = readFileSync(new URL("../aws/stats-reader.yaml", import.meta.url), "utf8");
@@ -49,4 +49,14 @@ test("集計なし: a day with no line reads as 集計なし, and a day written 
   const printed = report(extra, ["2026-12-11"]).join("\n");
   expect(printed).toContain("2026-12-11: 要求 1 件");
   expect(printed).not.toContain("203.0.113.9");
+});
+
+test("今日: today's line is printed after the days only when the stats group already holds it", () => {
+  const list = ["2026-12-13", "2026-12-14"];
+  const before = latestPerDay([JSON.stringify(stat("2026-12-13", 4))]);
+  expect(daysToPrint(before, list, "2026-12-15")).toEqual(list);
+  expect(report(before, daysToPrint(before, list, "2026-12-15")).join("\n")).not.toContain("2026-12-15");
+  const today = latestPerDay([JSON.stringify(stat("2026-12-13", 4)), JSON.stringify(stat("2026-12-15", 2))]);
+  expect(daysToPrint(today, list, "2026-12-15")).toEqual([...list, "2026-12-15"]);
+  expect(report(today, daysToPrint(today, list, "2026-12-15")).some(l => l.startsWith("2026-12-15: 要求 2 件"))).toBe(true);
 });

@@ -9,6 +9,7 @@ import { revisable, reviseText } from "./revise";
 import { exportFiles, tripHtml, tripMarkdown } from "./export";
 import { openField } from "./trip-keys";
 import { photosPageShown } from "./moments";
+import { PASSIVE_REFUSED_NOTICE } from "./passive-return";
 
 // Drives the screen of an already-running local host in a headless Chrome over the DevTools protocol: reordering by grip and by
 // arrow key, the time the host gives (a placeholder, "ごろ"), an item without a time given one by a drag and by the edit form, the
@@ -105,8 +106,10 @@ async function page(width: number, height: number, mobile: boolean, context?: st
   const size = async (w: number, h: number, touch: boolean) => { await s("Emulation.setDeviceMetricsOverride", { width: w, height: h, deviceScaleFactor: 2, mobile: touch }); await s("Emulation.setTouchEmulationEnabled", { enabled: touch, maxTouchPoints: 1 }); };
   await size(width, height, mobile);
   const evaluate = async (expression: string) => { const r = await s("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }); if (r.exceptionDetails) throw new Error(`${r.exceptionDetails.exception?.description ?? r.exceptionDetails.text} | in: ${expression.slice(0, 160)}`); return r.result.value; };
+  // A read that lands as the page moves to another one fails: the wait reads again, on whichever page it then is.
+  const betweenPages = (err: Error) => { if (!err.message.includes("Inspected target navigated or closed")) throw err; return false; };
   // A timed-out wait names the lines of this file that called it (Bun keeps the callers across awaits in the stack): which wait it was (#924).
-  const until = async (expression: string, ms = 10000) => { const at = [...(new Error().stack ?? "").matchAll(/verify-ui\.ts:(\d+)/g)].slice(1).map(m => "src/verify-ui.ts:" + m[1]).join(" < "); const end = Date.now() + ms; while (Date.now() < end) { if (await evaluate(expression)) return; await sleep(100); } throw new Error("timed out waiting for: " + expression + " | dialog: " + await evaluate(`(document.querySelector("#dialog")?.open ? "open " : "closed ") + (document.querySelector("#dialog")?.innerText ?? "")`).catch(() => "?") + " | notice: " + await evaluate(`[...document.querySelectorAll(".notice,[role=status],[role=alert]")].map(x => x.textContent).join(" / ")`).catch(() => "?") + " | at: " + at); };
+  const until = async (expression: string, ms = 10000) => { const at = [...(new Error().stack ?? "").matchAll(/verify-ui\.ts:(\d+)/g)].slice(1).map(m => "src/verify-ui.ts:" + m[1]).join(" < "); const end = Date.now() + ms; while (Date.now() < end) { if (await evaluate(expression).catch(betweenPages)) return; await sleep(100); } throw new Error("timed out waiting for: " + expression + " | dialog: " + await evaluate(`(document.querySelector("#dialog")?.open ? "open " : "closed ") + (document.querySelector("#dialog")?.innerText ?? "")`).catch(() => "?") + " | notice: " + await evaluate(`[...document.querySelectorAll(".notice,[role=status],[role=alert]")].map(x => x.textContent).join(" / ")`).catch(() => "?") + " | at: " + at); };
   const touch = (type: "touchStart" | "touchMove" | "touchEnd", x = 0, y = 0) => s("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x, y }] });
   const key = async (k: string, code: number) => { for (const type of ["keyDown", "keyUp"]) await s("Input.dispatchKeyEvent", { type, key: k, code: k, windowsVirtualKeyCode: code, ...(k === "Enter" && type === "keyDown" ? { text: "\r" } : {}) }); };
   const box = (selector: string) => evaluate(`(() => { const b = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); return { x: b.left + b.width / 2, y: b.top + b.height / 2, top: b.top, bottom: b.bottom }; })()`) as Promise<{ x: number; y: number; top: number; bottom: number }>;
@@ -789,6 +792,8 @@ async function members() {
   // item going on then (when there is one) and the map in a new tab. At 375px nothing runs off the side.
   // Once the map is shown every request stays on this origin: the tiles, the worker, the stylesheet. The dots are MapLibre's
   // markers over its canvas, and the map says whose data it draws.
+  // Counted from before the map is first shown in this document (the reloads above made it a new one).
+  await owner.evaluate(`(() => { window.cspViolations = 0; document.addEventListener("securitypolicyviolation", () => window.cspViolations++); return true; })()`);
   await tabTo(owner, "map", ".trip-map .spot"); await owner.until(`${spots} === 2`);
   await owner.until(`!!document.querySelector(".trip-map .maplibregl-canvas") && (document.querySelector(".trip-map .maplibregl-ctrl-attrib")?.textContent ?? "").includes("© OpenStreetMap contributors")`);
   // The credit is a link to OpenStreetMap's copyright and licence page, opened in a new tab (#841).
@@ -803,6 +808,7 @@ async function members() {
   const recordFiles = ["/map/regions.json", ...record.files.map(f => `/map/${f.name}.pmtiles`)].sort();
   for (const end = Date.now() + 10000; Date.now() < end && mapFiles().join() !== recordFiles.join();) await sleep(200);
   assert.deepEqual(mapFiles(), recordFiles, "the map asked other files than the record lists");
+  assert.equal(await owner.evaluate("window.cspViolations"), 0, "the map broke the CSP");
   assert.equal(await owner.evaluate(`document.querySelector(".content").textContent.includes("実際に通った道ではありません")`), true);
   // (d3b) A map zoomed in keeps where it looks (#574): the owner double-clicks the map; the participant leaves a third point (浅草寺,
   // a minute after their first, the seat's limit) and the owner's page, redrawn at its 20-second refresh with three dots, still
@@ -1172,6 +1178,8 @@ async function members() {
 }
 // Notes what each navigator.credentials.get asks for (the mediation and the extension names), and changes nothing.
 const recordGets = `window.gets = []; { const get = navigator.credentials.get.bind(navigator.credentials); navigator.credentials.get = o => { window.gets.push({ mediation: o?.mediation ?? null, extensions: Object.keys(o?.publicKey?.extensions ?? {}) }); return get(o); }; }`;
+// The codes the page's tab kept for the diagnosis (src/diagnostics.ts), oldest first.
+const keptCodes = (p: NonNullable<typeof owner>) => p.evaluate(`JSON.parse(sessionStorage.getItem("diagnostics") ?? "[]").map(e => e.code)`) as Promise<string[]>;
 // A browser with Passive Mode (#1246), which this Chrome does not have: getClientCapabilities says so, and a conditional get is held
 // like the browser's candidate until the scene picks a passkey (window.pick(credentialId)) or its signal aborts. The pick goes on to the
 // real get as the button's, with that one passkey allowed, so the virtual authenticator answers.
@@ -1207,6 +1215,19 @@ async function passiveScene(member: NonNullable<typeof owner>, authenticatorId: 
   const before = await seatNow();
   assert.equal((await credentials()).length, 1, "the member's authenticator holds more than the seat's passkey");
 
+  // #1356: the challenge asked behind the 401 screen for the candidate, refused (429), is kept as no failure. The screen's own
+  // failed read is, so the list read here is the one the page writes.
+  let refused = 0;
+  paused.set(member.session, ({ requestId }) => { refused++; void member.cdp("Fetch.fulfillRequest", { requestId, responseCode: 429, responseHeaders: [{ name: "Content-Type", value: "application/json" }], body: Buffer.from(JSON.stringify({ error: "しばらくしてから、もう一度お試しください" })).toString("base64") }); });
+  await member.cdp("Fetch.enable", { patterns: [{ urlPattern: "*/passkey/challenge*" }] });
+  try {
+    await member.evaluate(`sessionStorage.removeItem("diagnostics")`); await member.cdp("Network.clearBrowserCookies"); await member.cdp("Page.navigate", { url: `${origin}/c/${id}` });
+    for (let i = 0; i < 100 && !refused; i++) await sleep(100);
+    assert.equal(refused, 1, "the challenge for the candidate was not asked for");
+    await sleep(500);  // the page reads the refusal
+    assert.deepEqual(await keptCodes(member), ["load-failed-401"], "the refused challenge for the candidate was kept as a failure");
+  } finally { await member.cdp("Fetch.disable"); paused.delete(member.session); }
+
   // (a) 401 screen: one conditional request, passive, no allowCredentials, with the PRF extension; the seat's passkey brings the seat back.
   await loggedOut();
   assert.deepEqual(await member.evaluate(`window.passive.map(({ signal, ...p }) => p)`), [{ mediation: "conditional", uiMode: "passive", allowCredentials: null, extensions: ["prf"], prf: true }]);
@@ -1221,7 +1242,7 @@ async function passiveScene(member: NonNullable<typeof owner>, authenticatorId: 
   await member.cdp("WebAuthn.addCredential", { authenticatorId, credential: { credentialId: stranger, isResidentCredential: true, rpId: new URL(origin).hostname, privateKey: privateKey.export({ type: "pkcs8", format: "der" }).toString("base64"), userHandle: Buffer.from("stranger").toString("base64"), signCount: 0 } });
   await loggedOut();
   await member.evaluate(`window.pick(${JSON.stringify(stranger)})`);
-  await member.until(`${message} === "この旅行に登録したパスキーではありません。この旅行に登録したパスキーを選んでください。" && document.querySelector("#message").className === "message error" && window.passive.length === 2`, 15000);
+  await member.until(`${message} === ${JSON.stringify(PASSIVE_REFUSED_NOTICE)} && document.querySelector("#message").className === "message error" && window.passive.length === 2`, 15000);
   assert.equal(await member.evaluate(`!!document.querySelector('[data-action="passkey-login"]')`), true);
   assert.equal(await member.evaluate(`document.querySelector("main.empty h1")?.textContent`), "しおりを開けませんでした。");
   assert.equal((await credentials()).map(hex).includes(hex(stranger)), true, "the passkey no seat holds was removed from the OS's list");
@@ -1234,6 +1255,26 @@ async function passiveScene(member: NonNullable<typeof owner>, authenticatorId: 
   assert.equal(await member.evaluate(`(({ signal, ...p }) => [p.mediation, p.uiMode, p.allowCredentials, signal.aborted])(window.passive.at(-1))`).then(String), "conditional,passive,,false");
   await member.evaluate(`document.querySelector('[data-action="join"]').click()`);
   await member.until(`window.passive.at(-1).signal.aborted`);
+  // The button pressed while the chosen passkey is still being checked, and that check then fails: nothing is offered again
+  // behind the button's own check.
+  await nextMinute();
+  await loggedOut();
+  let held: string | undefined;
+  paused.set(member.session, ({ requestId }) => { held = requestId; });
+  await member.cdp("Fetch.enable", { patterns: [{ urlPattern: "*/passkey/session*" }] });
+  try {
+    await member.evaluate(`window.pick(${JSON.stringify(seatCredential)})`);
+    for (let i = 0; i < 100 && !held; i++) await sleep(100);
+    assert.ok(held, "the chosen passkey was not sent");
+    // The button's check stays open: the authenticator would answer it at once.
+    await member.evaluate(`{ const get = navigator.credentials.get; navigator.credentials.get = o => o?.mediation === "conditional" ? get(o) : new Promise(() => { window.modal = true; }); } document.querySelector('[data-action="passkey-login"]').click()`);
+    await member.until(`window.modal === true`, 15000);
+    const offered = await candidates();
+    await member.cdp("Fetch.fulfillRequest", { requestId: held, responseCode: 500, responseHeaders: [{ name: "Content-Type", value: "application/json" }], body: Buffer.from(JSON.stringify({ error: "確かめられませんでした" })).toString("base64") });
+    await member.until(`${message} === "確かめられませんでした"`, 15000);
+    await sleep(1000);  // a candidate offered again would have asked its challenge by now
+    assert.equal(await candidates(), offered, "a candidate was offered again behind the button's check");
+  } finally { await member.cdp("Fetch.disable"); paused.delete(member.session); }
   // The press of the button on the 401 screen cancels it too, and the button takes the seat back.
   await loggedOut(); const shown = await candidates();
   await member.evaluate(`document.querySelector('[data-action="passkey-login"]').click()`);
@@ -2054,6 +2095,25 @@ async function passkey() {
       assert.deepEqual(await lonely.evaluate(`[window.asked, window.made, window.names]`), [[asking, asking], 1, ["旅のカプセル/旅のカプセル"]]);
       assert.equal((await credentialsOf(lonely, lonelyAuthenticator)).length, 1);
       assert.equal(await purgeTrip(lonely, n.id), 200); left.pop();
+      // #1314: the same question from saving a diary entry, on a seat of the sealed trip with no passkey (it registers one first),
+      // the remembered passkey gone from the OS. Declined there, the form shows the same words.
+      for (const credentialId of await credentialsOf(lonely, lonelyAuthenticator)) await lonely.cdp("WebAuthn.removeCredential", { authenticatorId: lonelyAuthenticator, credentialId: Buffer.from(credentialId, "base64url").toString("base64") });
+      await nextMinute(); await owner.cdp("Page.navigate", { url: `${origin}/c/${capsuleId}` }); await owner.until(`!!document.querySelector('[data-action="manage"]')`, 20000);
+      await lonely.join(await invite("participant")); await lonely.until(held, 20000); await tabTo(lonely, "memories", ".diary form"); await arm(lonely);
+      await lonely.evaluate(`(() => { window.confirm = m => { window.asked.push(m); return window.asked.length === 1; }; document.querySelector("#message").textContent = ""; const f = document.querySelector('.diary form'); f.querySelector('[name=body]').value = "架空の日記"; f.requestSubmit(); return true; })()`);
+      await lonely.until(`window.asked.length === 2 && ${message} !== ""`, 20000);
+      assert.deepEqual(await lonely.evaluate(`[window.asked[0].startsWith("自分だけのメモは"), window.asked[1], window.made, ${message}]`), [true, asking, 0, "パスキーの操作を中止しました。"], "declining the question from the diary was not told as a stopped operation");
+      // #1314: a browser may answer a check naming a passkey its OS no longer has with another DOMException than NotAllowedError
+      // (a stand-in, InvalidStateError: this Chrome does not). The same question is asked, and the new passkey is made.
+      await nextMinute(); const o = await publishTrip(); left.push(o.id);
+      const gone = await lonely.evaluate(`JSON.parse(localStorage.getItem("member-passkey")).id`) as string;
+      const { identifier } = await lonely.cdp("Page.addScriptToEvaluateOnNewDocument", { source: `window.refused = 0; { const get = navigator.credentials.get.bind(navigator.credentials); navigator.credentials.get = o => { const named = o?.publicKey?.allowCredentials?.[0]?.id; if (!named || btoa(String.fromCharCode(...new Uint8Array(named))).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "") !== "${gone}") return get(o); window.refused++; return Promise.reject(new DOMException("stand-in", "InvalidStateError")); }; }` });
+      await lonely.join(o.url); await lonely.until(held); await arm(lonely); await press(lonely);
+      await lonely.until(`(${message} ?? "").startsWith("パスキーを登録しました") || document.querySelector("#message").className.includes("error")`, 20000);
+      assert.deepEqual(await lonely.evaluate(`[window.refused, window.asked, window.made, ${message}.startsWith("パスキーを登録しました")]`), [1, [asking], 1, true], "a check refused with InvalidStateError did not go on to a new passkey");
+      assert.equal((await credentialsOf(lonely, lonelyAuthenticator)).length, 1);
+      await lonely.cdp("Page.removeScriptToEvaluateOnNewDocument", { identifier });
+      assert.equal(await purgeTrip(lonely, o.id), 200); left.pop();
     } finally {
       for (const trip of left) { await lonely.cdp("Page.navigate", { url: `${origin}/c/${trip}` }).catch(() => undefined); const done = await purgeTrip(lonely, trip).catch(() => 0); if (done !== 200) console.log(`Could not remove the extra test capsule ${trip}: purge it by hand (title "${title}").`); }
       await lonely.close(); await dispose(lonelyContext);
@@ -2067,7 +2127,7 @@ async function passkey() {
   const [shared] = (await owner.cdp("WebAuthn.getCredentials", { authenticatorId })).credentials as Array<{ credentialId: string }>;
   await closeTrip(true); await sleep(2000);
   assert.deepEqual(((await owner.cdp("WebAuthn.getCredentials", { authenticatorId })).credentials as Array<{ credentialId: string }>).map(c => c.credentialId), [shared!.credentialId], "a passkey that sat on other trips' seats was dropped from the OS's list with one trip");
-  console.log("Passkey verification passed: a replacement of the owner's passkey past the check's five minutes (the current passkey checked, a new one made, the replaced one gone from the OS's list so only the new one is left, and a page without the Signal API replacing it as well), a passkey without PRF leaving no wrapped private key on the seat (and no 「パスキーで鍵を取り戻す」 once the storage is lost), the owner coming back with 「パスキーで戻る」 after IndexedDB and the cookie were cleared and holding the key again, the owner's passkey still in the OS's list after signing out, a revoked participant's passkey gone from it once the browser read the seat gone (not the first seat's, when a lapsed cookie joined another seat that was revoked), the passkey this device made used again on a second trip's seat instead of a new one (named 「旅のカプセル」, both trips taking the owner back, and it staying in the OS's list when a trip's seat or replacement went away while another trip used it, going only with the last), a new one asked for before it is made when the OS no longer has the remembered one, the trip then removed from the owner's screen and the owner's passkey gone with it.");
+  console.log("Passkey verification passed: a replacement of the owner's passkey past the check's five minutes (the current passkey checked, a new one made, the replaced one gone from the OS's list so only the new one is left, and a page without the Signal API replacing it as well), a passkey without PRF leaving no wrapped private key on the seat (and no 「パスキーで鍵を取り戻す」 once the storage is lost), the owner coming back with 「パスキーで戻る」 after IndexedDB and the cookie were cleared and holding the key again, the owner's passkey still in the OS's list after signing out, a revoked participant's passkey gone from it once the browser read the seat gone (not the first seat's, when a lapsed cookie joined another seat that was revoked), the passkey this device made used again on a second trip's seat instead of a new one (named 「旅のカプセル」, both trips taking the owner back, and it staying in the OS's list when a trip's seat or replacement went away while another trip used it, going only with the last), a new one asked for before it is made when the OS no longer has the remembered one (declined from the button and from saving a diary entry, both told as a stopped operation; asked as well when the check is refused with InvalidStateError, a stand-in), the trip then removed from the owner's screen and the owner's passkey gone with it.");
 }
 async function sealed() {
   const { owner } = await openTrip();
@@ -2977,6 +3037,8 @@ async function creator() {
     const c = await browser(); await go(c, delegation);
     await c.until(`${heading} === "作成権限を受け取る" && !!document.querySelector(".warning")`, 20000);
     assert.deepEqual(await c.evaluate(`[!!document.querySelector('[data-action="creator-register"]'), window.made]`), [false, 0]);
+    // #1356: the read that asked whether this browser holds the owner seat is kept as no failure.
+    assert.deepEqual(await keptCodes(c), [], "the delegation link's owner check was kept as a failure");
     // (e) B's own trip tab (another tab of the owner's browser, with a passkey of its own) given the link as a new fragment: the page
     // is read afresh as the delegation screen, and stays so through the page's reading every 20 seconds after the trip changed
     // (from the owner's other tab). Before #203's review (c392ef1) the trip was drawn back over it here.
@@ -2997,6 +3059,7 @@ async function creator() {
     // The same link again is refused as used, before any passkey.
     await go(b, delegation); await b.until(`(document.querySelector(".warning")?.textContent ?? "").includes("使用済み")`, 20000);
     assert.equal(await b.evaluate(`!!document.querySelector('[data-action="creator-register"]')`), false);
+    assert.deepEqual((await keptCodes(b)).filter(code => code.startsWith("passkey-failed")), [], "the used link's check was kept as a failure");  // #1356
     // (f) A revokes the delegate from 分けた作成者 (the confirm() answered yes): gone from the list, and B may no longer create.
     await nextMinute(); await a.cdp("Page.bringToFront"); await a.cdp("Page.reload"); await a.until(`!!document.querySelector('[data-action="creator-revoke-delegate"]')`, 20000);
     assert.deepEqual(await a.evaluate(`[...document.querySelectorAll('[data-action="creator-revoke-delegate"]')].map(x => x.dataset.title)`), [delegate]);
@@ -3011,13 +3074,25 @@ async function creator() {
     // still needed to remove the trip): the next group's pages are answered by the loopback host again.
     await owner!.cdp("Network.deleteCookies", { name: "capsule_creator", url: origin + "/v1/" });
     assert.equal((await account(owner!)).localOnly, true, "the loopback host does not answer the owner's page after the creator cookie was removed");
+    // #1356: a sign-in the person pressed, refused by the host, is still kept. The loopback host lets every page create, so the
+    // account is answered as a stranger's to draw the button; the session is refused (401). Last: it changes nothing above.
+    await nextMinute(); await a.cdp("Page.bringToFront");
+    const answered: Array<[string, number, object]> = [["/v1/account", 200, { canCreate: false, localOnly: false }], ["/v1/creators/session", 401, { error: "パスキーで本人確認してください" }]];
+    paused.set(a.session, ({ requestId, request }) => { const [, responseCode, body] = answered.find(([path]) => new URL(request.url).pathname === path)!; void a.cdp("Fetch.fulfillRequest", { requestId, responseCode, responseHeaders: [{ name: "Content-Type", value: "application/json" }], body: Buffer.from(JSON.stringify(body)).toString("base64") }); });
+    await a.cdp("Fetch.enable", { patterns: [{ urlPattern: "*/v1/account*" }, { urlPattern: "*/creators/session*" }] });
+    try {
+      await a.cdp("Page.reload"); await a.until(`!!document.querySelector('[data-action="creator-login"]')`, 20000);
+      await a.evaluate(`sessionStorage.removeItem("diagnostics")`);
+      await a.evaluate(`document.querySelector('[data-action="creator-login"]').click()`); await a.until(`${message} === "サインインできませんでした"`, 20000);
+      assert.deepEqual(await keptCodes(a), ["passkey-failed-401"], "a refused sign-in was not kept");
+    } finally { await a.cdp("Fetch.disable"); paused.delete(a.session); }
   } finally {
     for (const p of pages) { await p.close(); if (p.context) await dispose(p.context); }
     // Also when the group failed before (g): the owner's page is still open here (the group runner closes it).
     // A failure here (the owner's page already gone) does not hide the error the group failed with.
     if (owner) try { await owner.cdp("Network.deleteCookies", { name: "capsule_creator", url: origin + "/v1/" }); } catch { /* the page is gone */ }
   }
-  console.log("Creator verification: an enrollment link from the loopback host made a creator with a passkey (the creator card), 別の端末を追加 (the link on the clipboard only, a second browser the same creator), 作成権限を分ける (a non-URL refused, the delegation link on the clipboard only), a browser without the owner seat stopped before making a passkey, the link opened in the owner's trip tab read afresh and kept through the trip changing, taken there to a top page that stays (the delegate's card, no 作成権限を分ける), the used link refused, the delegate revoked from 分けた作成者 (no longer able to create), and the creator signed out; the capsule_creator cookie the group's trip owner took is removed from the shared browser, so the next group is answered by the loopback host.");
+  console.log("Creator verification: an enrollment link from the loopback host made a creator with a passkey (the creator card), 別の端末を追加 (the link on the clipboard only, a second browser the same creator), 作成権限を分ける (a non-URL refused, the delegation link on the clipboard only), a browser without the owner seat stopped before making a passkey, the link opened in the owner's trip tab read afresh and kept through the trip changing, taken there to a top page that stays (the delegate's card, no 作成権限を分ける), the used link refused, the delegate revoked from 分けた作成者 (no longer able to create), and the creator signed out; the used link and the delegation link's owner check left no failure in the diagnosis, a refused sign-in pressed by the creator did; the capsule_creator cookie the group's trip owner took is removed from the shared browser, so the next group is answered by the loopback host.");
 }
 
 try {

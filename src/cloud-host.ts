@@ -832,9 +832,15 @@ export class CloudHost {
         // no seat is consumed, the role is the same, and the browser that held the old cookie is signed out (one member, one browser).
         // Not limited by claim country: this is access after redemption, and the trip may be abroad.
         const v = z.object({ challenge: encoded, id: encoded, clientDataJSON: encoded, authenticatorData: encoded, signature: encoded }).strict().parse(input);
-        const used = this.passkeyChallengeOf(c, id, v.challenge), member = c.sessions.find(s => s.passkey?.id === v.id), grant = member && c.grants.find(g => g.id === member.grantId);
-        let counter: number | undefined;
-        if (used && member?.passkey && grant && grant.revoked === null && grant.expires > this.clock()) try { counter = verifyAssertion(v, { challenge: v.challenge, origin: this.env.CAPSULE_ORIGIN, rpId: rpIdOf(this.env.CAPSULE_ORIGIN) }, member.passkey); } catch { /* refused below */ }
+        const used = this.passkeyChallengeOf(c, id, v.challenge);
+        // Several seats may hold the id, each with its own key (POST passkey below): the seat returned is the one whose key the signature passes.
+        let counter: number | undefined, member: Session | undefined, grant: (typeof c.grants)[number] | undefined;
+        if (used) for (const s of c.sessions.filter(s => s.passkey?.id === v.id)) {
+          const g = c.grants.find(g => g.id === s.grantId);
+          if (!g || g.revoked !== null || g.expires <= this.clock()) continue;
+          try { counter = verifyAssertion(v, { challenge: v.challenge, origin: this.env.CAPSULE_ORIGIN, rpId: rpIdOf(this.env.CAPSULE_ORIGIN) }, s.passkey!); } catch { continue; }
+          member = s; grant = g; break;
+        }
         // One answer for every refusal, the same as an expired cookie gets: it must not reveal whether a passkey exists. A refusal writes nothing.
         if (counter === undefined || !used || !member?.passkey || !grant) fail(401, "この端末の登録は失効したか、期限が切れました");
         const secret = token(); member.passkey.counter = counter; member.digest = this.digest(secret); member.device = deviceLabel(req.headers.get("user-agent")); member.lastUsed = grant.lastUsed = member.seen = this.clock();
@@ -992,7 +998,9 @@ export class CloudHost {
           const used = this.passkeyChallengeOf(c, id, v.challenge);
           if (!used) fail(401, "もう一度やり直してください");
           let passkey: Passkey | undefined; try { const here = { challenge: v.challenge, origin: this.env.CAPSULE_ORIGIN, rpId: rpIdOf(this.env.CAPSULE_ORIGIN) }; passkey = "signature" in v ? verifyPossession(v, here, this.clock()) : verifyRegistration(v, here, this.clock()); } catch { /* refused below */ }
-          if (!passkey || c.sessions.some(s => s !== member && s.passkey?.id === passkey.id)) fail(400, "パスキーを登録できませんでした");
+          // Only the same credential (id and key material) is refused: by the id alone, a member of the trip who knows another's id
+          // could put it on their own seat first, under another key, and keep its holder from registering it (#1312).
+          if (!passkey || c.sessions.some(s => s !== member && s.passkey && samePasskey(s.passkey, passkey))) fail(400, "パスキーを登録できませんでした");
           // The seat's own passkey handed in again (the same id and key material, however the key is spelled: samePasskey) keeps the
           // highest signature counter seen: the one its assertion here carries was checked from zero, and may be older than the
           // check's or the stored one. Another key under the same id starts from its own counter.

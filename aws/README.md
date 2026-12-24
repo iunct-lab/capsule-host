@@ -23,6 +23,8 @@ sam validate --lint --template-file aws/template.yaml
 sam deploy --template-file aws/template.yaml --stack-name $STACK --resolve-s3 --capabilities CAPABILITY_IAM --region ap-northeast-1 --profile YOUR_PROFILE --parameter-overrides WebCodeBucket=$BUCKET WebCodeVersion=$VERSION --no-execute-changeset
 ```
 
+SAM CLI 1.175.0 以上の `sam deploy … --resolve-s3` は、`aws-sam-cli-managed-default` スタックへの `cloudformation:GetTemplate`・`cloudformation:DescribeStackResource` の権限も要る。
+
 変更セットで、テーブル（`Data`）・`Assets` バケット・`Media` バケットが置き換え・削除になっていないことを見る。`Media`（写真の置き場。下の「写真の置き場」）を足す配置では、変更セットは `Media` の追加、`Host` と `WebRole` の IAM の追加、2 つの関数の環境変数 `CAPSULE_MEDIA_BUCKET` の追加だけのはず。Web Function は空の環境変数を受けない（変更セットの作成が止まる）ので、空が正しい `ClaimCountries`・`DisabledActions` は、空のときは変数を付けない作りになっている。
 
 Lambda同時実行上限が10の新規アカウントは予約同時実行を確保できず、Hostの作成に失敗する。上限引き上げまでは `--parameter-overrides ReservedConcurrency=-1` で予約を無効化する。この場合のHostの抑止は無くなる（`/v1/*` の上限は Web Function の `RateLimit` と `MaxEnvironments`。下の「レート制限とスロットル」）ため、Service Quotasで引き上げて既定の5へ戻す。`sam deploy` は渡さなかったパラメータを前回の値のまま使うので、-1から戻すときは `ReservedConcurrency=5` を明示して渡す。作成失敗でロールバックした場合、Retain指定のS3/DynamoDBは空のまま残るので、中身が空であることを確認して手動で削除する。
@@ -266,7 +268,7 @@ Host が数える上限（`src/cloud-host.ts` の `rate()`。1 分あたり、Dy
 | 設定 | 値 | 超えたとき |
 |---|---|---|
 | `ThrottleConfig.RateLimit`（パラメータ `WebRateLimit`） | 100 rps | 超えた分は Lambda が 429 で返し、関数に届かない。値は 100 の倍数で、**100 rps が下限**。0 は全停止（503） |
-| `ScalingConfig.MaxEnvironments` | 2 | 環境が 2 つとも一杯（環境ごとに最大 64 の同時要求）なら、待たせずに 429（`lambda-web-error-type: Platform.EndpointMaxEnvThrottle`） |
+| `ScalingConfig.MaxEnvironments` | 2 | 環境が 2 つとも一杯なら、待たせずに 429（`lambda-web-error-type: Platform.EndpointMaxEnvThrottle`）。環境ごとの同時要求の上限は Lambda が関数の使われ方から決め（最大 64）、ずっと小さいことがある。1 環境 2 本（合わせて 4 本）のときは、5 本目からの同時の要求が 429 になりうる |
 
 続けて 100 rps 受けた最悪の月は約 259M 要求で、Web Function の要求料金（0.30 USD/百万、US East の公開価格。東京は公開されていない）だけで約 78 USD に、動いた CPU 時間とメモリが足される。実際の旅行の通信はこれよりずっと少ない。誰でもこれを使い切れるので、可用性の保証ではない。WAF は固定費がかかるので置かない。細かい上限は Host の `rate()`（上の表。IP・ログイン・カプセル単位）が受け持つ。Web Function の環境は無通信の 3〜5 分で止まり、固定費は無い。
 

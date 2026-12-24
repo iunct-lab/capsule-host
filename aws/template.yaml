@@ -194,12 +194,10 @@ Resources:
       RetentionInDays: 90
   Web:
     Type: AWS::Lambda::WebFunction
-    Metadata: { cfn-lint: { config: { ignore_checks: [E3006] } } }
     Properties:
       FunctionName: !Sub '${AWS::StackName}-web'
   WebRevision:
     Type: AWS::Lambda::WebFunctionRevision
-    Metadata: { cfn-lint: { config: { ignore_checks: [E3006] } } }
     Properties:
       FunctionName: !Ref Web
       BuildConfig:
@@ -225,7 +223,6 @@ Resources:
     DependsOn: [WebLogsLocal]
   WebEndpoint:
     Type: AWS::Lambda::WebFunctionEndpoint
-    Metadata: { cfn-lint: { config: { ignore_checks: [E3006] } } }
     Properties:
       FunctionName: !Ref Web
       EndpointName: prod
@@ -236,12 +233,10 @@ Resources:
       ThrottleConfig: { RateLimit: !Ref WebRateLimit }
   WebAccess:
     Type: AWS::CloudFront::OriginAccessControl
-    Metadata: { cfn-lint: { config: { ignore_checks: [E3031] } } }
     Properties:
       OriginAccessControlConfig: { Name: !Sub '${AWS::StackName}-web', OriginAccessControlOriginType: lambda, SigningBehavior: always-amz-auth, SigningProtocol: sigv4 }
   WebInvoke:
     Type: AWS::Lambda::ResourcePolicy
-    Metadata: { cfn-lint: { config: { ignore_checks: [E3006] } } }
     Properties:
       ResourceArn: !GetAtt WebEndpoint.FunctionArn
       PolicyDocument:

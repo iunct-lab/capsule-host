@@ -1,5 +1,5 @@
 import { describe, test, expect, afterEach } from "bun:test";
-import { createHash, generateKeyPairSync } from "node:crypto";
+import { createHash, generateKeyPairSync, type KeyObject } from "node:crypto";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1375,6 +1375,83 @@ describe("passkeys", () => {
     expect((await x.t.request("/passkey", "POST", { challenge: fresh.challenge, ...replacement.register(fresh.challenge), check: { challenge: check.challenge, id: device.id, ...device.assert(check.challenge) } }, x.first)).status).toBe(200);
     expect(stored(x.t)).toContain(replacement.id); now += 61000;
     expect((await back(y.t, device)).status).toBe(200); expect((await back(x.t, device)).status).toBe(401);
+  });
+
+  test("another seat holds the same id with another key: the seat's own passkey is still taken, and returns to its own seat", async () => {
+    const refusal = async (r: Response) => ({ status: r.status, error: ((await r.json()) as { error?: string }).error });
+    const device = fakeAuthenticator(), copied = fakeAuthenticator({ credentialId: Buffer.from(device.id, "base64url") });
+    expect(copied.id).toBe(device.id);
+    // The squatter takes its seat before the holder of the passkey, so it is the first seat with that id in the capsule.
+    const trip = async () => {
+      const t = await setup(), owner = await stepUp(t.request, await t.login(t.created.url)); await t.sealByOwner(owner);
+      const invite = await (await t.request("/grants", "POST", { role: "participant", label: "p", seats: 3, expiresAt: t.seed.spec.lifecycle.purgeAt, confirm: true }, owner)).json();
+      const squatter = await t.login(invite.url), holder = await t.login(invite.url), third = await t.login(invite.url);
+      const made = await challenge(t);
+      expect((await t.request("/passkey", "POST", { challenge: made.challenge, ...copied.register(made.challenge) }, squatter)).status).toBe(200);
+      return { t, squatter, holder, third };
+    };
+    const payload = (t: Awaited<ReturnType<typeof setup>>) => (t.db.db.query("SELECT payload FROM trip_capsules").get() as { payload: string }).payload;
+    const self = async (t: Awaited<ReturnType<typeof setup>>, cookie: string) => ((await (await t.request("", "GET", undefined, cookie)).json()) as { self: { id: string } }).self.id;
+    // Both shapes are taken: a passkey just made, and one remembered from another trip's seat.
+    const x = await trip(), made = await challenge(x.t);
+    expect(await refusal(await x.t.request("/passkey", "POST", { challenge: made.challenge, ...device.register(made.challenge) }, x.holder))).toEqual({ status: 200, error: undefined });
+    const y = await trip(), kept = await challenge(y.t);
+    expect(await refusal(await y.t.request("/passkey", "POST", { challenge: kept.challenge, ...device.remembered(kept.challenge) }, y.holder))).toEqual({ status: 200, error: undefined });
+    // The same id with the same key is still one seat's only, however the other seat got it.
+    const dup = await challenge(x.t), before = payload(x.t);
+    expect(await refusal(await x.t.request("/passkey", "POST", { challenge: dup.challenge, ...device.remembered(dup.challenge) }, x.third))).toEqual({ status: 400, error: "パスキーを登録できませんでした" });
+    expect(payload(x.t)).toBe(before);
+    // Coming back goes to the seat whose key the signature passes.
+    now += 61000; // the login rate limit is 15 a minute
+    const back = async (d: typeof device, key?: KeyObject) => { const c = (await challenge(x.t)).challenge; return x.t.request("/passkey/session", "POST", { challenge: c, id: d.id, ...d.assert(c, { key }) }); };
+    const seats = { holder: await self(x.t, x.holder), squatter: await self(x.t, x.squatter) };
+    expect(seats.holder).not.toBe(seats.squatter);
+    for (const [d, seat] of [[device, seats.holder], [copied, seats.squatter]] as const) {
+      const returned = await back(d);
+      expect(returned.status).toBe(200);
+      expect(await self(x.t, returned.headers.get("set-cookie")!.split(";")[0]!)).toBe(seat);
+    }
+    // A signature neither seat's key passes is refused like any other, and nothing is written.
+    const stored = payload(x.t);
+    expect(await refusal(await back(device, generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey))).toEqual({ status: 401, error: "この端末の登録は失効したか、期限が切れました" });
+    expect(payload(x.t)).toBe(stored);
+    // Nor is a seat whose invite is revoked, or past its time, whatever its key passes. The stored invite alone is changed: the
+    // Host drops a seat past its own time before it looks for one.
+    for (const closed of [{ revoked: now }, { expires: now }]) {
+      const c = JSON.parse(stored) as { grants: Array<{ id: string }>; sessions: Array<{ id: string; grantId: string }> };
+      Object.assign(c.grants.find(g => g.id === c.sessions.find(s => s.id === seats.holder)!.grantId)!, closed);
+      x.t.db.db.query("UPDATE trip_capsules SET payload = ?").run(JSON.stringify(c));
+      expect(await refusal(await back(device))).toEqual({ status: 401, error: "この端末の登録は失効したか、期限が切れました" });
+    }
+  });
+
+  // A seat with a passkey and the key of its own entries, and a second passkey this browser remembers from another trip's seat,
+  // sent to the seat in the remembered shape with the current passkey's check.
+  const remembering = async () => {
+    const t = await setup(), owner = await stepUp(t.request, await t.login(t.created.url)); await t.sealByOwner(owner);
+    const member = await t.login((await (await t.request("/grants", "POST", { role: "participant", label: "p", expiresAt: t.seed.spec.lifecycle.purgeAt, confirm: true }, owner)).json()).url);
+    await withKey(t.request, member, seal("wrapped-by-the-first"));
+    const current = devices.get(member)!, x = await setup(), next = fakeAuthenticator(), made = await challenge(x);
+    expect((await x.request("/passkey", "POST", { challenge: made.challenge, ...next.register(made.challenge) }, await x.login(x.created.url))).status).toBe(200);
+    const seat = () => JSON.parse((t.db.db.query("SELECT payload FROM trip_capsules").get() as { payload: string }).payload).sessions.find((s: any) => s.privateKey) as { passkey: { id: string }; privateKey: { wrapped: string; passkey: string } };
+    const replace = async (extra: Record<string, unknown>) => {
+      const check = (await challenge(t)).challenge, fresh = (await challenge(t)).challenge;
+      return t.request("/passkey", "POST", { challenge: fresh, ...next.remembered(fresh), check: { challenge: check, id: current.id, ...current.assert(check) }, ...extra }, member);
+    };
+    return { current, next, seat, replace };
+  };
+  test("a remembered passkey replaces the seat's passkey with the current one's check and the memo key rewrapped", async () => {
+    const { current, next, seat, replace } = await remembering();
+    expect(seat().privateKey).toEqual({ wrapped: seal("wrapped-by-the-first"), passkey: current.id });
+    expect((await replace({ privateKey: seal("rewrapped-by-the-second") })).status).toBe(200);
+    expect(seat().passkey.id).toBe(next.id);
+    expect(seat().privateKey).toEqual({ wrapped: seal("rewrapped-by-the-second"), passkey: next.id });
+  });
+  test("a remembered passkey without the memo key rewrapped is refused and changes nothing", async () => {
+    const { seat, replace } = await remembering(), before = seat();
+    const refused = await replace({});
+    expect(refused.status).toBe(400); expect(((await refused.json()) as { error: string }).error).toBe("自分だけのメモの鍵を包み直してください");
+    expect(seat().passkey).toEqual(before.passkey); expect(seat().privateKey).toEqual(before.privateKey);
   });
 
   test("a seat's own passkey handed in again keeps the highest counter seen, and an id in another spelling is no passkey", async () => {

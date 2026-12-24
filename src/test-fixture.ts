@@ -36,10 +36,10 @@ export const testBoard = (): { spec: BoardSpec; document: BoardDocument } => ({
 });
 
 // Stands in for a platform authenticator: builds the two byte strings a browser hands to the server.
-export function fakeAuthenticator(options: { rsa?: boolean; origin?: string } = {}) {
+export function fakeAuthenticator(options: { rsa?: boolean; origin?: string; credentialId?: Buffer } = {}) {
   const origin = options.origin ?? "https://trip.example", rpId = new URL(origin).hostname, b64 = (b: Uint8Array) => Buffer.from(b).toString("base64url");
   const pair = options.rsa ? generateKeyPairSync("rsa", { modulusLength: 2048 }) : generateKeyPairSync("ec", { namedCurve: "P-256" });
-  const credentialId = randomBytes(20);
+  const credentialId = options.credentialId ?? randomBytes(20);
   let counter = 0;
   const authData = (flags: number, site: string, attested: boolean) => {
     const head = Buffer.alloc(37); createHash("sha256").update(site).digest().copy(head); head[32] = flags; head.writeUInt32BE(counter, 33);

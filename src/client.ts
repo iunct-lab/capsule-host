@@ -15,7 +15,7 @@ import { openField, sealField, openPhotoImage, openPhotoLocation, sealPhoto, typ
 import { privateReviseText, takePrivate, privateDiff } from "./private-revise";
 import { droppable, expiredIn, listedRow, shared, withPasskey, type Joined } from "./joined";
 import { linkNote, memberTags, revokeConfirm, revokeNote, waitingSeats, type ListedGrant } from "./seat-status";
-import { canInstall, deviceLabel } from "./device";
+import { canInstall, canLinkManifest, deviceLabel } from "./device";
 import { diagnosis, entries as diagnosticEntries, record, type Code } from "./diagnostics";
 import { autoDue, footprints, spotsOf, type Point } from "./footprints";
 import type { MapCamera, MapData } from "./map";
@@ -1361,9 +1361,10 @@ async function sealFirst() {
     await reload(); notice("旅行を、メンバーにだけ読める形にしました。");
   } catch (err) { notice((err as Error).message, true); } finally { sealing = false; }
 }
-const installable = () => canInstall(navigator as { install?: unknown }, matchMedia("(display-mode: standalone)").matches);
-// The manifest is linked only where it can be used, so other browsers and the top page never fetch it.
-function linkManifest() { if (id && installable() && !document.head.querySelector('link[rel="manifest"]')) document.head.append(Object.assign(document.createElement("link"), { rel: "manifest", href: `/v1/c/${id}/manifest.webmanifest` })); }
+const asApp = () => matchMedia("(display-mode: standalone)").matches;
+const installable = () => canInstall(navigator as { install?: unknown }, asApp());
+// Linked on a trip's page for the browser's menu to install it (canLinkManifest); the top page, the installed app and Safari never fetch it.
+function linkManifest() { if (id && canLinkManifest(navigator, asApp()) && !document.head.querySelector('link[rel="manifest"]')) document.head.append(Object.assign(document.createElement("link"), { rel: "manifest", href: `/v1/c/${id}/manifest.webmanifest` })); }
 const installButton = () => installable() ? button("ホーム画面に置く", "install", "quiet") : "";
 function render() {
   linkManifest();

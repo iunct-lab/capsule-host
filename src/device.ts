@@ -8,3 +8,6 @@ export function deviceLabel(ua: string | null) {
 export const CLAIM_WINDOW = 3 * 86400000;
 // Whether the page can offer to put the trip on the home screen: the browser has Web Install (navigator.install, Chrome 158 and later) and this page is not already the installed app.
 export function canInstall(nav: { install?: unknown }, standalone: boolean) { return typeof nav.install === "function" && !standalone; }
+// Whether the page links the trip's manifest, which lets the browser's own menu install it, navigator.install or not. Not as the installed app,
+// and not in Safari (the browser with navigator.standalone): its home-screen app has its own storage, without the seat's key.
+export function canLinkManifest(nav: object, standalone: boolean) { return !standalone && !("standalone" in nav); }

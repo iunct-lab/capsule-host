@@ -56,7 +56,9 @@ AssetsBucket出力で指定された非公開S3へ `dist/public/` の9ファイ�
 | `BudgetLimitUsd` / `BudgetEmail` | `0` / 空 | アカウント全体の月額予算の通知（下の「保存・費用・残る検証」） |
 | `PermissionsBoundary` | 空 | スタックのロール（`HostRole`・`WebRole`・`StatsRole`）に付ける権限境界。使わなければ空のまま |
 
-パラメータだけを変える（コードは配置し直さない）ときは、スタックが今持つパラメータの一覧から引数を作り、変更セットで更新する。変えるもの以外は `UsePreviousValue=true` で渡す（渡さなかったパラメータは既定値に戻るので、一覧は手で書かず、スタックから取る。旧テンプレートのパラメータも前の値のまま残る）。値は `"…"` で包んで渡すので、カンマ区切りの値も 1 つの値になる。
+パラメータだけを変える（コードは配置し直さない）ときは、スタックが今持つパラメータの一覧から引数を作り、変更セットで更新する。変えるもの以外は `UsePreviousValue=true` で渡す（渡さなかったパラメータは既定値に戻るので、一覧は手で書かず、スタックから取る。旧テンプレートのパラメータも前の値のまま残る）。値は `"…"` で包んで渡すので、カンマ区切りの値も 1 つの値になる。配置に実行ロールを使う環境（`update-stack` を持たず、実行ロールを渡す変更セットだけを許すロール）では、`create-change-set` に `--role-arn <実行ロール>` を足す。
+
+まず、変更セットを作って表を出すところまでを打つ。
 
 ```bash
 STACK=<スタック名> REGION=ap-northeast-1 PROFILE=YOUR_PROFILE
@@ -73,11 +75,16 @@ aws cloudformation create-change-set --stack-name $STACK --change-set-name $CS -
 aws cloudformation wait change-set-create-complete --stack-name $STACK --change-set-name $CS --region $REGION --profile $PROFILE
 aws cloudformation describe-change-set --stack-name $STACK --change-set-name $CS --region $REGION --profile $PROFILE \
   --query 'Changes[].ResourceChange.[Action,LogicalResourceId,Replacement]' --output table
+```
+
+表で `Data`・`Assets`・`Media` が置き換え・削除になっていないことを見てから、次を同じシェルで打って実行する（`$STACK`・`$REGION`・`$PROFILE`・`$CS` を使う）。
+
+```bash
 aws cloudformation execute-change-set --stack-name $STACK --change-set-name $CS --region $REGION --profile $PROFILE
 aws cloudformation wait stack-update-complete --stack-name $STACK --region $REGION --profile $PROFILE
 ```
 
-`describe-change-set` の表で、`Data`・`Assets`・`Media` が置き換え・削除になっていないことを見てから実行する。配置に実行ロールを使う環境（`update-stack` を持たず、実行ロールを渡す変更セットだけを許すロール）では、`create-change-set` に `--role-arn <実行ロール>` を足す。Lambda の環境変数を `update-function-configuration` で直接書かない（解決済みの秘密を含む全変数の書き直しになり、テンプレートとずれる）。
+Lambda の環境変数を `update-function-configuration` で直接書かない（解決済みの秘密を含む全変数の書き直しになり、テンプレートとずれる）。
 
 ### 写真の置き場（`Media`）
 

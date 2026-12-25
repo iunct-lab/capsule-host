@@ -712,7 +712,8 @@ async function plan() {
   console.log("Plan verification passed: the owner's first opening making the trip's key (the seat's public keys listed, 「この端末に鍵がある」), a passkey check before the owner's important actions (the first invite registers one, the second asks nothing), no チャットで直す in the owner's header, reordering by grip (touch) and by arrow key with the host's new time shown as a placeholder (ごろ), an item without a time given one by a drag and by the edit form (required, the placeholder box unticked by a new time), 詳細 / リスト kept across a reload and reordered from the list, a line opening its card, an end typed / moved with the start / refused before it / emptied with the free time and overlap shown in both views (after an item inside a long one too), shared/personal entries on list boundaries (zero extra height, unchanged row positions, targets at least 24px) and adding one there (the form offering the host's time, a placeholder; the heading's button after the last item; another day by its time; by keyboard; dragged like any other), the 候補・相談 tab saying what each column is for (nothing off the side at 375px), the night theme's preview banner, day tabs, notice and invite warning at a contrast of 4.5 or more, the owner adding, renaming and removing 準備 and 費用メモ lines (kept across a reload), the owner changing a 候補's words and removing a 相談 (kept across a reload, nothing off the side at 375px), 旅を保存 at 375px (the trip page saved as one file (downloaded, or handed to the share sheet as text/html) for every role, Markdown copied to the clipboard, or shown selected when the clipboard is refused; the ZIP and a line per file of the trip's exports for the owner only, the same dialog from 共有・管理), 招待とオーナーの履歴 in 共有・管理 at 375px (an invite issued and revoked from the screen listed first, newest first, with the date and time, the role, the link's name and this phone's member name and device), 「削除」 in 予定を編集 and not in 予定を追加 (the confirm answered no sends nothing; answered yes the item alone leaves its day and stays gone after a reload; a participant's page has neither 編集 nor 削除).");
 }
 // The install button of a trip's page (#1197), on a page that is already open on the trip. The browser's Web Install is counted by a
-// stand-in, so it does not matter whether this Chrome has the real one; without one, there is neither button nor manifest link.
+// stand-in, so it does not matter whether this Chrome has the real one. Without one there is no button, but the manifest is still linked
+// (the browser's menu installs from it), except in Safari, told by navigator.standalone.
 async function installScene(member: NonNullable<typeof owner>, id: string, joined: string) {
   const manifest = `link[rel="manifest"]`;
   // The dialog after joining offers it exactly where this Chrome itself has Web Install (before any stand-in below).
@@ -727,7 +728,20 @@ async function installScene(member: NonNullable<typeof owner>, id: string, joine
   await member.cdp("Page.removeScriptToEvaluateOnNewDocument", { identifier: counted });
   const { identifier: gone } = await member.cdp("Page.addScriptToEvaluateOnNewDocument", { source: `delete Navigator.prototype.install;` });
   await member.reload();
-  assert.deepEqual(await member.evaluate(`[!!document.querySelector('[data-action="install"]'), !!document.querySelector('${manifest}')]`), [false, false], "neither button nor link without Web Install");
+  const offered = `[!!document.querySelector('[data-action="install"]'), document.querySelectorAll('${manifest}').length]`;
+  assert.deepEqual(await member.evaluate(offered), [false, 1], "no button but the manifest link without Web Install");
+  // Installability is asked of a page in the default context (the owner's seat): in a context of its own Chrome only answers in-incognito.
+  const installer = await page(390, 844, true);
+  await installer.cdp("Page.addScriptToEvaluateOnNewDocument", { source: `delete Navigator.prototype.install;` });
+  await installer.cdp("Page.navigate", { url: `${origin}/c/${id}` }); await installer.until(drawn);
+  assert.deepEqual(await installer.evaluate(offered), [false, 1]);
+  assert.deepEqual((await installer.cdp("Page.getInstallabilityErrors")).installabilityErrors, [], "the browser's menu can install the page");
+  await installer.close();
+  // Safari's stand-in, still without Web Install.
+  const { identifier: safari } = await member.cdp("Page.addScriptToEvaluateOnNewDocument", { source: `Object.defineProperty(Navigator.prototype, "standalone", { configurable: true, get: () => false });` });
+  await member.reload();
+  assert.deepEqual(await member.evaluate(offered), [false, 0], "no manifest link in Safari");
+  await member.cdp("Page.removeScriptToEvaluateOnNewDocument", { identifier: safari });
   await member.cdp("Page.removeScriptToEvaluateOnNewDocument", { identifier: gone });
   // Opened again by the address alone (no # secret): the member's seat still opens the trip.
   await member.cdp("Page.navigate", { url: `${origin}/c/${id}` }); await member.until(drawn);

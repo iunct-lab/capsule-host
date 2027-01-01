@@ -673,6 +673,96 @@ async function plan() {
   await owner.evaluate(`document.querySelector('#dialog form[data-form="budget"]').requestSubmit()`); await owner.until(`${message} === "保存しました。"`);
   await owner.reload(); await tabTo(owner, "budget", ".amount");
   assert.deepEqual(await owner.evaluate(`[...document.querySelectorAll(".grid .card")].map(c => [c.querySelector("h3").textContent, c.querySelector(".amount").textContent])`), [["宿", "¥24,000"]]);
+  // (j2) Another member's change while a list's form is open (here: sent from the page behind the form, as that member's screen
+  // would). Another line changed: both stay. The same line changed or removed: nothing is saved, the present words stand under
+  // the line, what was typed stays, and the next press saves it. A line removed here and changed there comes back.
+  await nextMinute();
+  const hostList = (list: "checklist" | "budget") => owner!.evaluate(`(async () => (await (await vfetch("/v1/c/${capsuleId}")).json()).document.${list})()`) as Promise<Array<{ id: string; title: string; amount?: string; description?: string }>>;
+  // `was` is the ciphertext the host keeps; `put` holds plain words, sealed by sendFromPage as the screen seals them.
+  const elsewhere = async (list: "checklist" | "budget", put: Array<{ id: string; title: string; amount?: number; description?: string }>, remove: string[] = []) => {
+    const kept = await hostList(list), was = (id: string) => { const r = kept.find(x => x.id === id); return r && (list === "checklist" ? [r.title] : [r.title, r.amount!, r.description!]); };
+    assert.equal((await sendFromPage("document", { type: `${list}-lines`, put: put.map(r => ({ ...r, ...(was(r.id) ? { was: was(r.id) } : {}) })), remove: remove.map(id => ({ id, was: was(id) })) }, "PATCH")).status, 200);
+  };
+  const openList = async (list: "checklist" | "budget") => { await tabTo(owner!, list === "checklist" ? "check" : "budget", `[data-action="edit-${list}"]`); await owner!.evaluate(`document.querySelector('[data-action="edit-${list}"]').click()`); await owner!.until(`!!document.querySelector('#dialog form[data-form="${list}"]')`); };
+  const save = (list: "checklist" | "budget") => owner!.evaluate(`document.querySelector('#dialog form[data-form="${list}"]').requestSubmit()`);
+  const inputs = `[...document.querySelectorAll("#dialog [data-row] [name=title]")].map(t => t.value)`;
+  const notes = `[...document.querySelectorAll("#dialog .list-note")].map(n => [n.previousElementSibling.querySelector("[name=title]").value, n.previousElementSibling.classList.contains("clash"), n.textContent])`;
+  const clashed = "同じ行を別の人が先に変えました。印の付いた行を確かめて、もう一度保存してください。";
+  const revisionNow = () => owner!.evaluate(`(async () => (await (await vfetch("/v1/c/${capsuleId}")).json()).document.revision)()`) as Promise<number>;
+  await openList("checklist");
+  const [first, second, third] = await owner.evaluate(`[...document.querySelectorAll("#dialog [data-row]")].map(r => r.dataset.id)`) as [string, string, string];
+  // Nothing changed: the form closes and nothing is sent.
+  const untouched = await revisionNow(); await save("checklist"); await owner.until(`!document.querySelector("#dialog").open`); assert.equal(await revisionNow(), untouched);
+  await openList("checklist"); await fill(`[data-id="${first}"]`, "title", "集合場所を決める");
+  await elsewhere("checklist", [{ id: second, title: "予約を確認した" }, { id: "map", title: "地図を持つ" }]);
+  await save("checklist"); await owner.until(`${message} === "保存しました。"`);
+  await owner.reload(); await tabTo(owner, "check", ".checks");
+  assert.deepEqual(await owner.evaluate(checks), ["集合場所を決める", "予約を確認した", "充電器を持つ", "地図を持つ"]);
+  await openList("checklist"); await fill(`[data-id="${first}"]`, "title", "朝8時に駅"); await fill(`[data-id="${third}"]`, "title", "充電器（USB-C）");
+  await elsewhere("checklist", [{ id: first, title: "昼に<駅>" }, { id: second, title: "予約の確認" }], [third]);
+  const before = await revisionNow();
+  await save("checklist"); await owner.until(`!!document.querySelector("#dialog .list-note")`);
+  assert.deepEqual(await owner.evaluate(notes), [["朝8時に駅", true, "別の人が「昼に<駅>」に直しました。"], ["充電器（USB-C）", true, "別の人が消しました。保存すると、もう一度足します。"]]);
+  assert.deepEqual(await owner.evaluate(inputs), ["朝8時に駅", "予約の確認", "地図を持つ", "充電器（USB-C）"]);
+  await owner.until(`${message} === "${clashed}"`);
+  assert.equal(await revisionNow(), before, "a clashing save wrote something");
+  assert.equal(await owner.evaluate(fits), true, "the checklist form with its notes runs off the side of a 375px screen");
+  // Changed once more before the second press: told again, still nothing written.
+  await elsewhere("checklist", [{ id: first, title: "夕方に駅" }]);
+  const again = await revisionNow();
+  await save("checklist"); await owner.until(`document.querySelector("#dialog .list-note")?.textContent === "別の人が「夕方に駅」に直しました。"`);
+  assert.deepEqual(await owner.evaluate(inputs), ["朝8時に駅", "予約の確認", "地図を持つ", "充電器（USB-C）"]);
+  assert.equal(await revisionNow(), again, "a clashing save wrote something");
+  await save("checklist"); await owner.until(`${message} === "保存しました。" && !document.querySelector("#dialog").open`);
+  await owner.reload(); await tabTo(owner, "check", ".checks");
+  assert.deepEqual(await owner.evaluate(checks), ["朝8時に駅", "予約の確認", "地図を持つ", "充電器（USB-C）"]);
+  // The trip key replaced meanwhile (answered by CDP: api() reads the trip again and its error holds no status): with no line
+  // clashing, the save is sent once more by itself. Then refused every time: sent twice, no more, and the input stays.
+  let answers = [{ error: "旅行の鍵が替わりました。開き直してください" }] as Array<{ error: string }>, sends = 0;
+  paused.set(owner.session, ({ requestId, request }) => {
+    const body = request.method === "PATCH" ? (sends++, answers.shift()) : undefined;
+    void owner!.cdp(body ? "Fetch.fulfillRequest" : "Fetch.continueRequest", { requestId, ...(body ? { responseCode: 409, responseHeaders: [{ name: "Content-Type", value: "application/json" }], body: Buffer.from(JSON.stringify(body)).toString("base64") } : {}) });
+  });
+  try {
+    await openList("checklist"); await fill(`[data-id="${first}"]`, "title", "朝9時に駅");
+    await owner.cdp("Fetch.enable", { patterns: [{ urlPattern: "*/document*" }] });
+    await save("checklist"); await owner.until(`${message} === "保存しました。" && !document.querySelector("#dialog").open`);
+    assert.equal(sends, 2);
+    await owner.cdp("Fetch.disable"); await openList("checklist"); await fill(`[data-id="${first}"]`, "title", "朝10時に駅");
+    const refusal = "同じ行を別の人が先に変えました。再読込して内容を確認し、もう一度操作してください";
+    answers = Array.from({ length: 5 }, () => ({ error: refusal })); sends = 0;
+    await owner.cdp("Fetch.enable", { patterns: [{ urlPattern: "*/document*" }] });
+    await save("checklist"); await owner.until(`${message} === "${refusal}"`); await sleep(500);
+    assert.equal(sends, 2, "the save was sent again more than once");
+    assert.equal(await owner.evaluate(`document.querySelector('#dialog [data-id="${first}"] [name=title]').value`), "朝10時に駅");
+    assert.equal(await owner.evaluate(`document.querySelector('#dialog form button.primary').disabled`), false);
+  } finally { await owner.cdp("Fetch.disable"); paused.delete(owner.session); }
+  await owner.evaluate(`document.querySelector('#dialog [data-action="close"]').click()`);
+  // A 費用メモ line removed here and changed there is not removed: it comes back as it is now.
+  await openList("budget");
+  const stay = await owner.evaluate(`document.querySelector("#dialog [data-row]").dataset.id`) as string;
+  await owner.evaluate(`document.querySelector('#dialog [data-id="${stay}"] [data-action="remove-row"]').click()`);
+  await elsewhere("budget", [{ id: stay, title: "宿", amount: 26000, description: "2 泊・1 人あたり" }]);
+  await save("budget"); await owner.until(`!!document.querySelector("#dialog .list-note")`);
+  assert.deepEqual(await owner.evaluate(notes), [["宿", true, "別の人が「宿 ¥26,000」に直したので、消していません。消すなら、もう一度「削除」を押してください。"]]);
+  assert.equal(await owner.evaluate(`document.querySelector('#dialog [data-row] [name=amount]').value`), "26000");
+  assert.equal(await owner.evaluate(fits), true, "the budget form with its note runs off the side of a 375px screen");
+  // Changed in both, the description too: it is said, since the input holds another.
+  await fill(`[data-id="${stay}"]`, "amount", "27000");
+  await elsewhere("budget", [{ id: stay, title: "宿", amount: 28000, description: "3 泊" }]);
+  await save("budget"); await owner.until(`document.querySelector("#dialog .list-note")?.textContent === "別の人が「宿 ¥28,000」（説明：3 泊）に直しました。"`);
+  // 「削除」 takes the note with its line.
+  await owner.evaluate(`document.querySelector('#dialog [data-id="${stay}"] [data-action="remove-row"]').click()`);
+  assert.equal(await owner.evaluate(`document.querySelectorAll("#dialog [data-row], #dialog .list-note").length`), 0);
+  await owner.evaluate(`document.querySelector('#dialog [data-action="close"]').click()`);
+  // A check from a page that has not read another member's change since: taken, and the change stays.
+  await owner.reload(); await tabTo(owner, "check", ".checks");
+  await elsewhere("checklist", [{ id: second, title: "予約は済んだ" }]);
+  assert.equal((await owner.evaluate(checks) as string[])[1], "予約の確認", "the page had already read the change: not a stale version");
+  const firstCheck = `document.querySelector('[data-check="${first}"]')`;
+  await owner.evaluate(`${firstCheck}.click()`); await owner.until(`document.querySelectorAll(".checks .check span")[1].textContent === "予約は済んだ" && ${firstCheck}.checked`);
+  // A fresh page (no 「保存しました。」 left on it for the next scene's wait) and a fresh minute of the seat's 120 requests.
+  await owner.reload(); await nextMinute();
   // (o) 候補・相談 posts, still at 375px: the owner changes a 候補's words (the form holds the words it had) and takes a 相談 out
   // after a confirm; a reload shows both so. A card with 「直す」「消す」 runs off neither the screen nor its own edge.
   const posts = `[...document.querySelectorAll(".two-columns > section")].map(s => [...s.querySelectorAll("article .entry-body")].map(p => p.textContent))`;

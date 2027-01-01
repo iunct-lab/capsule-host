@@ -45,8 +45,8 @@ export function checkBoard(input: unknown, now: number): { ok: true; validated: 
   catch (e) { return { ok: false, errors: e instanceof ZodError ? problems(e, "") : [{ path: "", message: (e as Error).message }] }; }
 }
 // What a member asks of a board: a trip's asks without those of its items (adding, moving, promoting a suggestion to one).
-const [check, suggest, comment, reflect, rewrite, remove, include, , , notes, , checklist, budget] = operationSchema.options;
-export const boardOperationSchema = z.discriminatedUnion("type", [check, suggest, comment, reflect, rewrite, remove, include, notes, checklist, budget]);
+const [check, suggest, comment, reflect, rewrite, remove, include, , , notes, , checklist, budget, , checklistLines, budgetLines] = operationSchema.options;
+export const boardOperationSchema = z.discriminatedUnion("type", [check, suggest, comment, reflect, rewrite, remove, include, notes, checklist, budget, checklistLines, budgetLines]);
 // Without an end date there is no time after the trip: memories are written while it is active.
 export function stateOfBoard(spec: Pick<BoardSpec, "lifecycle">, forced: string | null, now: number): State {
   if (now >= +new Date(spec.lifecycle.purgeAt)) return "purged";
@@ -68,5 +68,5 @@ export function validateBoardSealed(spec: unknown, document: unknown, createdAt:
   bounded([d.suggestions, d.checklist, d.comments, d.reflections, d.budget], { spec: s, document: d });
   return { spec: s, document: d };
 }
-const [sCheck, sSuggest, sComment, sReflect, sRewrite, sRemove, sInclude, , , sNotes, , sChecklist, sBudget] = sealedOperationSchema.options;
-export const boardSealedOperationSchema = z.discriminatedUnion("type", [sCheck, sSuggest, sComment, sReflect, sRewrite, sRemove, sInclude, sNotes, sChecklist, sBudget]);
+const [sCheck, sSuggest, sComment, sReflect, sRewrite, sRemove, sInclude, , , sNotes, , sChecklist, sBudget, , sChecklistLines, sBudgetLines] = sealedOperationSchema.options;
+export const boardSealedOperationSchema = z.discriminatedUnion("type", [sCheck, sSuggest, sComment, sReflect, sRewrite, sRemove, sInclude, sNotes, sChecklist, sBudget, sChecklistLines, sBudgetLines]);

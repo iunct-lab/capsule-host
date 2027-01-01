@@ -3,7 +3,7 @@ import { seal, open, LocalKeyStore } from "./key-store";
 import { SsmKeyStore } from "./aws-key-store";
 import { LocalD1 } from "./local-d1";
 
-const hmac = "secret".repeat(10), plain = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz";
+const hmac = "secret".repeat(10), plain = "sk-ant-api03-" + "x".repeat(40);
 test("seal and open round-trip", () => {
   const sealed = seal(hmac, "creator-1", plain);
   expect(open(hmac, "creator-1", sealed)).toBe(plain);

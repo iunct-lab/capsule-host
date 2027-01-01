@@ -1302,7 +1302,8 @@ export class CloudHost {
           this.respec(c, next.spec); c.document = { ...next.document, revision: c.document.revision + 1 }; delete c.previous;
           response = Response.json({ revision: c.document.revision });
         } else if (action === "document" && req.method === "PATCH") {
-          this.match(req, c); if (role === "viewer" || state === "frozen") fail(403, "読み取り専用です");
+          if (!kit.itemwise(input)) this.match(req, c);
+          if (role === "viewer" || state === "frozen") fail(403, "読み取り専用です");
           const note = kit.apply({ spec: c.spec, document: c.document, created: c.created, sealed: Boolean(c.sealed), role: role, state, seat: member.id, now: this.clock() }, input);
           response = Response.json({ revision: c.document.revision, ...note });
         } else fail(404, "操作が見つかりません");

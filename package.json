@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "bun src/main.ts",
     "start": "bun src/main.ts",
-    "typecheck": "bun -e 'if (Bun.semver.order(Bun.version, \"1.4.3\") < 0) { console.error(\"bun 1.4.3 以上が要ります（今は \" + Bun.version + \"）\"); process.exit(1) }' && bun --check",
+    "typecheck": "bun -e 'if (Bun.semver.order(Bun.version, \"1.4.5\") < 0) { console.error(\"bun 1.4.5 以上が要ります（今は \" + Bun.version + \"）\"); process.exit(1) }' && bun --check",
     "test": "bun test src scripts",
     "schema": "bun src/json-schema.ts",
     "validate": "bun src/validate.ts",

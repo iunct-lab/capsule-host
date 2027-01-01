@@ -44,6 +44,8 @@ export type DomainKit<S extends Envelope = Envelope, D extends Versioned = Versi
   recipe: { text: string; generate: string };
   // A pasted or generated answer, checked as publishing checks it.
   judge(text: string, now: number): Judged;
+  // Whether the request finds a clash by itself. The host asks the document's version (If-Match) of every other one.
+  itemwise(input: unknown): boolean;
   // Applies one request of a member to the document in place, and checks the result as `validate` does, the version moving
   // by one. Who may ask what is the kit's; the host has refused a viewer and a frozen capsule already. The returned fields
   // are told back with the version.

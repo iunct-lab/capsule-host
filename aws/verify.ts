@@ -3,7 +3,7 @@ import { randomBytes, randomInt } from "node:crypto";
 import { invoke } from "./invoke";
 import type { DayStats } from "../src/log-stats";
 import { latestPerDay } from "../src/stats-report";
-import { challengeOf, fakeAuthenticator, handKey, refusals, sealedRequests, testTrip, type CapsuleRequest } from "../src/test-fixture";
+import { challengeOf, fakeAuthenticator, handKey, linesScene, refusals, sealedRequests, testTrip, type CapsuleRequest } from "../src/test-fixture";
 import { regionsOf } from "../src/mapdata";
 import { newLinkSecret, openLinkKey, sealLinkKey, openName, openPoint, sealName, sealPoint, openTrip, openCapsule, resealTrip, sealOperation, sealMove, newSeatKeys, newTripKey, seatPublic, signEdge, unwrapSeatSecret, unwrapTripKey, wrapSeatSecret, wrapTripKey, acceptRekey, openField, sealField, sealPhoto, openPhotoImage, reachableSeats, resealAll, signRekey, type SeatKeys } from "../src/trip-keys";
 import { assistSealingKey, newMemoKey, open as openEntryText, openEntry, seal as sealText, sealEntry, unwrapMemoKey, wrapMemoKey, wrappingKey, type SealedEntry } from "../src/private-entries";
@@ -275,7 +275,7 @@ try {
   for (const op of [{ type: "checklist", checklist: [] }, { type: "budget", budget: [] }, { type: "rewrite", list: "suggestions", id: "x", body: "x" }, { type: "remove", list: "comments", id: "x" }, { type: "drop", id: "x" }]) assert.equal((await request(api("/document"), "PATCH", op, participant)).status, 403);
   assert.equal((await request(api("/document"), "PATCH", { type: "check", id: "c3", done: true }, owner, 1, "https://evil.example")).status, 403);
   assert.equal((await request(api("/document"), "PATCH", { type: "check", id: "c3", done: true }, participant)).status, 200);
-  assert.equal((await request(api("/document"), "PATCH", { type: "check", id: "c3", done: false }, owner)).status, 409);
+  assert.equal((await request(api("/document"), "PATCH", { type: "notes", body: "古い版からの書き込み" }, owner)).status, 409);
   // A member's own entry, sealed as the screen seals it (src/private-entries.ts): random bytes stand in for the passkey's PRF
   // output, the memo key is wrapped and handed in after the seat's passkey, then a plan whose title, body and place hold a
   // marker is put, and a diary entry holding it is applied. The member reads both back and opens them; the owner's trip holds neither the marker nor its
@@ -693,6 +693,9 @@ try {
   assert.equal((await ideas()).find(x => x.id === idea)?.body, "丘で星を見たい");
   assert.equal((await request(api("/document"), "PATCH", { type: "remove", list: "suggestions", id: idea }, owner, posted + 1)).status, 200);
   assert.equal((await ideas()).some(x => x.id === idea), false);
+  // A tick and a save of the 準備 list or 費用メモ by lines ask for no version; a line changed first is refused.
+  await linesScene((path = "", method, body, cookie, revision, source) => request(api(path), method, body, cookie, revision, source), under, { editor, participant });
+  console.log("lines: saves of different lines and a tick from one old version all stayed; the same line changed first was 409 and wrote nothing; a participant saved no lines (403)");
   // One member is removed individually: the other stays, and the seat does not reopen. The sealed scene above took part of
   // the passkey check's five minutes, so the owner checks again.
   await stepUp();

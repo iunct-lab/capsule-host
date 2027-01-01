@@ -1,3 +1,4 @@
+import "./bun-floor";
 import { chmodSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { CloudHost, secure } from "./cloud-host";

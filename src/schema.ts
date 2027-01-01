@@ -162,6 +162,12 @@ export function validateSealed(spec: unknown, document: unknown, createdAt: numb
 // What a member asks of the trip's document (PATCH document). The screen checks a plain one with this before sealing it (spec「5.3 暗号化した旅行で Host にできないこと」).
 const body = z.string().trim().min(1).max(4000);
 const posts = z.enum(["suggestions", "comments"]);
+// A save by lines: the lines to add or change and the ones to remove, each with what the screen saw of it (`was`,
+// src/list-lines.ts lineOf) unless it is new. In a sealed trip `was` is the ciphertext the host keeps.
+const lines = <T extends "checklist-lines" | "budget-lines", R extends z.ZodRawShape, W extends z.ZodTypeAny>(type: T, row: R, was: W, max: number) => z.object({
+  type: z.literal(type), put: z.array(z.object({ id: z.string(), ...row, was: z.array(was).optional() }).strict()).max(max),
+  remove: z.array(z.object({ id: z.string(), was: z.array(was) }).strict()).max(max),
+}).strict();
 export const operationSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("check"), id: z.string(), done: z.boolean() }).strict(),
   z.object({ type: z.literal("suggest"), author, body }).strict(),
@@ -180,8 +186,11 @@ export const operationSchema = z.discriminatedUnion("type", [
   // The whole list at once, as the screen's form holds it, stored trimmed; the shape and the ranges are left to `validate` below.
   z.object({ type: z.literal("checklist"), checklist: z.array(z.object({ id: z.string(), title: z.string().trim() }).strict()).max(200) }).strict(),
   z.object({ type: z.literal("budget"), budget: z.array(z.object({ id: z.string(), title: z.string().trim(), amount: z.number(), description: z.string().trim() }).strict()).max(100) }).strict(),
-  // One item taken out of the plan, by its id alone. Kept last: the sealed form and a board pick the others by their place in this list.
+  // One item taken out of the plan, by its id alone. The sealed form and a board pick the others by their place in this list.
   z.object({ type: z.literal("drop"), id: z.string() }).strict(),
+  // New operations go after this line, for the same reason.
+  lines("checklist-lines", { title: z.string().trim() }, z.string(), 200),
+  lines("budget-lines", { title: z.string().trim(), amount: z.number(), description: z.string().trim() }, z.string(), 100),
 ]);
 export type Operation = z.infer<typeof operationSchema>;
 // The same asks in a sealed trip: the words arrive as ciphertext. A post's id is the screen's, since its words are sealed
@@ -200,6 +209,8 @@ export const sealedOperationSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("checklist"), checklist: z.array(z.object({ id: z.string(), title: cipher(CIPHER.short) }).strict()).max(200) }).strict(),
   z.object({ type: z.literal("budget"), budget: z.array(z.object({ id: z.string(), title: cipher(CIPHER.short), amount: cipher(CIPHER.amount), description: cipher(CIPHER.text) }).strict()).max(100) }).strict(),
   operationSchema.options[13],
+  lines("checklist-lines", { title: cipher(CIPHER.short) }, cipher(CIPHER.short), 200),
+  lines("budget-lines", { title: cipher(CIPHER.short), amount: cipher(CIPHER.amount), description: cipher(CIPHER.text) }, cipher(CIPHER.text), 100),
 ]);
 export type SealedOperation = z.infer<typeof sealedOperationSchema>;
 // A new trip gives every item a time: one not yet decided is written anyway and marked `timeTentative`. Only publishing

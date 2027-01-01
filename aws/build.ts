@@ -1,3 +1,4 @@
+import "../src/bun-floor";
 import { mkdir, copyFile } from "node:fs/promises";
 import { source } from "./source";
 import { banner, notice, packageOf } from "../src/notices";

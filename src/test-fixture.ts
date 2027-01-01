@@ -1,4 +1,6 @@
+import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, randomBytes, sign, type KeyObject } from "node:crypto";
+import { lineOf } from "./list-lines";
 import { emptyTrip } from "./template";
 import type { BoardSpec, BoardDocument } from "./board-schema";
 import { newLinkSecret, newSeatKeys, sealLinkKey, newTripKey, openCapsule, openName, openPoint, sealMove, sealName, sealOperation, sealPoint, sealSpec, seatPublic, wrapTripKey } from "./trip-keys";
@@ -139,7 +141,7 @@ export async function handKey(request: CapsuleRequest, capsuleId: string, giver:
 // so a test reads and writes the trip's words as it would a plain trip's. Words the browser itself refuses do not seal: the
 // call throws, as the screen shows the message before sending (the host's own checks of plain words are a plain trip's). A test counts revisions from the trip as
 // published: the `revisions` the seal took are added to what it sends (If-Match) and taken off what it reads.
-const WORDS = ["suggest", "comment", "reflect", "rewrite", "item", "promote", "notes", "checklist", "budget"];
+const WORDS = ["suggest", "comment", "reflect", "rewrite", "item", "promote", "notes", "checklist", "budget", "checklist-lines", "budget-lines"];
 export function sealedRequests(request: CapsuleRequest, capsuleId: string, { trip, revisions }: { trip: CryptoKey; revisions: number }, generation = 1): CapsuleRequest {
   const id = () => crypto.randomUUID().replaceAll("-", ""), name = (kind: "member" | "grant" | "footprint", of: string, n: string) => sealName(trip, capsuleId, generation, kind, of, n);
   const read = async (cookie?: string) => (await (await request("", "GET", undefined, cookie)).json()) as { spec: never; document: never; self?: { id: string; label: string } };
@@ -179,4 +181,34 @@ export function sealedRequests(request: CapsuleRequest, capsuleId: string, { tri
     const json = await open(path, method, await res.clone().json());
     return new Response(JSON.stringify(json), { status: res.status, statusText: res.statusText, headers: res.headers });
   };
+}
+
+// The save-by-lines scene of src/verify-http.ts and aws/verify.ts, on a sealed trip with a check on "c1". `request` is a
+// member's browser (sealedRequests); `kept` reads the capsule as the host keeps it, which is where a screen's `was` comes from.
+// Every request carries the published trip's version: none of these asks for the present one.
+export async function linesScene(request: CapsuleRequest, kept: CapsuleRequest, { editor, participant }: { editor: string; participant: string }) {
+  const read = async (from: CapsuleRequest) => (await (await expectOk(from("", "GET"))).json()).document;
+  const lines = (list: "checklist" | "budget", put: object[]) => ({ type: `${list}-lines`, put, remove: [] });
+  const save = async (op: object, cookie?: string) => assert.equal((await request("/document", "PATCH", op, cookie)).status, 200);
+  await save(lines("checklist", [{ id: "line-a", title: "雨具" }, { id: "line-b", title: "傘" }]));
+  await save(lines("budget", [{ id: "line-a", title: "宿", amount: 100, description: "" }, { id: "line-b", title: "交通", amount: 200, description: "" }]));
+  const screen = await read(kept), was = (list: "checklist" | "budget", id: string) => lineOf(list, screen[list].find((x: { id: string }) => x.id === id));
+  // Two members save different lines from that one screen, and a participant ticks from it: everything stays.
+  await save({ type: "check", id: "c1", done: true }, participant);
+  await save(lines("checklist", [{ id: "line-a", title: "雨合羽", was: was("checklist", "line-a") }]));
+  await save(lines("budget", [{ id: "line-a", title: "宿", amount: 150, description: "", was: was("budget", "line-a") }]));
+  await save(lines("checklist", [{ id: "line-b", title: "長靴", was: was("checklist", "line-b") }]), editor);
+  await save(lines("budget", [{ id: "line-b", title: "電車", amount: 200, description: "", was: was("budget", "line-b") }]), editor);
+  // The same line, changed first: nothing of the later save is written, its new line included.
+  const before = await read(kept);
+  for (const [list, words] of [["checklist", { title: "後の題" }], ["budget", { title: "後の題", amount: 1, description: "" }]] as const) {
+    const res = await request("/document", "PATCH", lines(list, [{ id: "line-new", ...words }, { id: "line-a", ...words, was: was(list, "line-a") }]), editor);
+    assert.deepEqual([res.status, (await res.json()).error], [409, "同じ行を別の人が先に変えました。再読込して内容を確認し、もう一度操作してください"]);
+    assert.equal((await request("/document", "PATCH", lines(list, []), participant)).status, 403);
+  }
+  assert.deepEqual(await read(kept), before);
+  const after = await read(request), mine = <T extends { id: string }>(list: T[]) => list.filter(x => x.id.startsWith("line-"));
+  assert.deepEqual(mine<{ id: string; title: string }>(after.checklist).map(x => x.title), ["雨合羽", "長靴"]);
+  assert.deepEqual(mine<{ id: string; title: string; amount: number }>(after.budget).map(x => [x.title, x.amount]), [["宿", 150], ["電車", 200]]);
+  assert.equal(after.checklist.find((x: { id: string }) => x.id === "c1").done, true);
 }

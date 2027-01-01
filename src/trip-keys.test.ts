@@ -146,6 +146,23 @@ describe("sealed trip records", () => {
     expect(opened.document.items[1]!.place).toEqual({ label: "店" });
     expect(opened.unreadable).toEqual(["comment/m1"]); expect(opened.document.comments).toEqual([]);
   });
+  test("行ごとの操作: sealOperation seals the words of `put` and passes `was` and `remove` as they are", async () => {
+    const key = await newTripKey(), doc: Document = fullTrip().document, was = ["v1.1.AAAA"], amounts = ["v1.1.AAAA", "v1.1.BBBB", "v1.1.CCCC"];
+    const list = await sealOperation(key, "trip-a", 1, { type: "checklist-lines", put: [{ id: "c1", title: " 傘 ", was }, { id: "c9", title: "雨具" }], remove: [{ id: "c2", was }] }, doc) as any;
+    expect(sealedOperationSchema.safeParse(list).success).toBe(true);
+    for (const w of ["傘", "雨具"]) expect(JSON.stringify(list)).not.toContain(w);
+    expect([list.put[0].was, "was" in list.put[1], list.remove]).toEqual([was, false, [{ id: "c2", was }]]);
+    expect(await openField(key, "trip-a", "checklist", "c1", "title", list.put[0].title)).toBe("傘");
+    const cost = await sealOperation(key, "trip-a", 1, { type: "budget-lines", put: [{ id: "b1", title: "旅館", amount: 1000, description: "朝食つき", was: amounts }], remove: [{ id: "b2", was: amounts }] }, doc) as any;
+    expect(sealedOperationSchema.safeParse(cost).success).toBe(true);
+    for (const w of ["旅館", "朝食つき"]) expect(JSON.stringify(cost)).not.toContain(w);
+    expect([cost.put[0].was, cost.remove]).toEqual([amounts, [{ id: "b2", was: amounts }]]);
+    for (const [field, plain] of [["title", "旅館"], ["amount", "1000"], ["description", "朝食つき"]] as const) expect(await openField(key, "trip-a", "budget", "b1", field, cost.put[0][field])).toBe(plain);
+    // Words the plain trip would refuse are refused before sealing; the host takes no plain `was` of a sealed trip.
+    await expect(sealOperation(key, "trip-a", 1, { type: "checklist-lines", put: [{ id: "c1", title: "" }], remove: [] }, doc)).rejects.toThrow();
+    await expect(sealOperation(key, "trip-a", 1, { type: "budget-lines", put: [{ id: "b1", title: "x", amount: -1, description: "" }], remove: [] }, doc)).rejects.toThrow();
+    expect(sealedOperationSchema.safeParse({ ...list, remove: [{ id: "c2", was: ["平文"] }] }).success).toBe(false);
+  });
   test("操作: sealOperation checks the plain words, then seals them into the sealed form", async () => {
     const key = await newTripKey(), t = fullTrip(), doc: Document = t.document;
     const ops = [

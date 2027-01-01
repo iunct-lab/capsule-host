@@ -18,6 +18,7 @@ import { recipe, boardRecipe } from "./recipe";
 import { revisable, reviseTrip, undoTrip } from "./revise";
 import { emptyTrip } from "./template";
 import { b64 } from "./private-entries";
+import { lineOf } from "./list-lines";
 import { newLinkSecret, openLinkKey, sealLinkKey, openName, openPoint, sealName, sealPoint, sealTrip, sealMove, sealSpec, openField, openTrip, sealOperation, newSeatKeys, newTripKey, seatPublic, signEdge, unwrapSeatSecret, unwrapTripKey, verifyEdge, wrapSeatSecret, wrapTripKey, acceptRekey, reachableSeats, resealAll, sealField, signRekey, signSuccession, openCapsule, type SeatKeys } from "./trip-keys";
 
 // Exercises actual SQLite statements through D1's asynchronous shape, without claiming remote D1 QA.
@@ -81,9 +82,12 @@ test("publisher cannot read trips without capability; invite role and CAS surviv
     const login = await req(path + "/sessions", "POST", { secret: new URL(invite.url).hash.slice(3) }); expect(login.status).toBe(200);
     const cookie = login.headers.get("Set-Cookie")!.split(";")[0]!;
     expect((await req(path + "/document", "PATCH", { type: "notes", body: "unauthorized" }, cookie)).status).toBe(403);
+    // Two ticks from the same version both land; two writes of the memo from the same version do not.
     const results = await Promise.all([true, false].map(done => req(path + "/document", "PATCH", { type: "check", id: "c3", done }, cookie)));
-    expect(results.map(r => r.status).sort()).toEqual([200, 409]);
+    expect(results.map(r => r.status)).toEqual([200, 200]);
     identity = "creator-1";
+    const memos = await Promise.all(["a", "b"].map(body => req(path + "/document", "PATCH", { type: "notes", body }, ownerCookie, 3)));
+    expect(memos.map(r => r.status).sort()).toEqual([200, 409]);
     expect((await req(path + "/revoke", "POST", { id: invite.grantId, confirm: true }, ownerCookie)).status).toBe(200);
     identity = null; expect((await req(path, "GET", undefined, cookie)).status).toBe(401);
     now = +new Date(testTrip().spec.lifecycle.purgeAt);
@@ -439,11 +443,16 @@ describe("capability permissions and session boundaries", () => {
   test("stale updates are rejected without losing the first edit", async () => {
     const t = await setup(), owner = await t.login(t.created.url);
     await t.sealByOwner(owner);
-    const op = { type: "check", id: "c3", done: true };
-    expect((await t.request("/document", "PATCH", op, owner)).status).toBe(200);
-    expect((await t.request("/document", "PATCH", { ...op, done: false }, owner)).status).toBe(409);
+    expect((await t.request("/document", "PATCH", { type: "notes", body: "最初の編集" }, owner)).status).toBe(200);
+    // Everything but a tick and a save by lines is still held to the version of the whole trip.
+    for (const op of [{ type: "notes", body: "後の編集" }, { type: "checklist", checklist: [] }, { type: "budget", budget: [] }, { type: "suggest", author: "A", body: "x" }, { type: "comment", author: "A", body: "x" }, { type: "drop", id: "walk" }]) {
+      const res = await t.request("/document", "PATCH", op, owner);
+      expect([res.status, await res.json()]).toEqual([409, { error: "別の人が更新しました。再読込して内容を確認し、もう一度操作してください" }]);
+    }
+    expect((await t.request("/document", "PATCH", { type: "check", id: "c3", done: true }, owner)).status).toBe(200);
     const data = await (await t.request("", "GET", undefined, owner)).json();
-    expect(data.document.revision).toBe(2);
+    expect(data.document.revision).toBe(3);
+    expect(data.document.notes).toBe("最初の編集");
     expect(data.document.checklist.find((x: any) => x.id === "c3").done).toBe(true);
   });
   test("Spec collaboration settings are enforced by the API", async () => {
@@ -540,6 +549,131 @@ describe("capability permissions and session boundaries", () => {
     } finally { dbs.splice(0).forEach(d => d.close()); rmSync(directory, { recursive: true, force: true }); }
   });
 });
+// The 準備 list and the 費用メモ saved line by line, through the real host, with what is written sealed as a member's browser seals
+// it (src/trip-keys.ts sealOperation) and `was` taken from what the host keeps, as the screen holds it (src/list-lines.ts).
+describe("saving by lines", () => {
+  const conflict = [409, "同じ行を別の人が先に変えました。再読込して内容を確認し、もう一度操作してください"];
+  const seeded = () => {
+    const seed = testTrip();
+    seed.document.budget = [{ id: "b1", title: "宿", amount: 24000, description: "2泊" }, { id: "b2", title: "交通", amount: 3000, description: "" }, { id: "b3", title: "食事", amount: 5000, description: "" }];
+    return seed;
+  };
+  const answer = async (res: Response) => [res.status, (await res.json()).error];
+  async function members(seed = seeded()) {
+    const t = await setup(undefined, {}, seed), owner = await stepUp(t.request, await t.login(t.created.url)), { trip } = await t.sealByOwner(owner);
+    const invite = async (role: string) => t.login((await (await t.request("/grants", "POST", { role, label: role, expiresAt: t.seed.spec.lifecycle.purgeAt, confirm: true }, owner)).json()).url);
+    const raw = capsuleAt(t.host, t.created.id);
+    // `view`: what a member's screen last read, as the host keeps it (the words in ciphertext).
+    const view = async () => (await (await raw("", "GET", undefined, owner)).json()).document as any;
+    const was = (v: any, list: "checklist" | "budget", id: string) => lineOf(list, v[list].find((r: { id: string }) => r.id === id));
+    const send = async (v: { revision: number }, op: object, cookie = owner) => raw("/document", "PATCH", await sealOperation(trip, t.created.id, 1, op, { suggestions: [] } as never), cookie, v.revision);
+    const lines = (list: "checklist" | "budget", put: object[] = [], remove: object[] = []) => ({ type: `${list}-lines`, put, remove });
+    const words = async () => (await (await t.request("", "GET", undefined, owner)).json()).document;
+    return { ...t, owner, invite, view, was, send, lines, words };
+  }
+
+  test("lines: two members: saves of different lines from the same version, at once or one after the other, both stay", async () => {
+    const t = await members(), editor = await t.invite("editor");
+    expect((await t.send(await t.view(), { type: "check", id: "c1", done: true })).status).toBe(200);
+    const v = await t.view();
+    const first = [
+      t.lines("checklist", [{ id: "c1", title: "集合の時刻を決める", was: t.was(v, "checklist", "c1") }, { id: "o1", title: "傘" }], [{ id: "c2", was: t.was(v, "checklist", "c2") }]),
+      t.lines("budget", [{ id: "b1", title: "宿", amount: 30000, description: "2泊", was: t.was(v, "budget", "b1") }, { id: "o2", title: "土産", amount: 1000, description: "" }]),
+    ];
+    const second = [
+      t.lines("checklist", [{ id: "e1", title: "充電器" }], [{ id: "c3", was: t.was(v, "checklist", "c3") }]),
+      t.lines("budget", [{ id: "b2", title: "電車", amount: 3000, description: "往復", was: t.was(v, "budget", "b2") }], [{ id: "b3", was: t.was(v, "budget", "b3") }]),
+    ];
+    for (const op of first) expect((await t.send(v, op)).status).toBe(200);
+    // The editor's screen still holds the version from before both.
+    for (const op of second) expect((await t.send(v, op, editor)).status).toBe(200);
+    const doc = await t.words();
+    expect(doc.checklist).toEqual([{ id: "c1", title: "集合の時刻を決める", done: true }, { id: "o1", title: "傘", done: false }, { id: "e1", title: "充電器", done: false }]);
+    expect(doc.budget).toEqual([{ id: "b1", title: "宿", amount: 30000, description: "2泊" }, { id: "b2", title: "電車", amount: 3000, description: "往復" }, { id: "o2", title: "土産", amount: 1000, description: "" }]);
+    expect(doc.revision).toBe(6);
+    const w = await t.view();
+    const both = await Promise.all([
+      t.send(w, t.lines("checklist", [{ id: "o1", title: "折りたたみ傘", was: t.was(w, "checklist", "o1") }])),
+      t.send(w, t.lines("checklist", [{ id: "e1", title: "充電ケーブル", was: t.was(w, "checklist", "e1") }]), editor),
+    ]);
+    expect(both.map(r => r.status)).toEqual([200, 200]);
+    const after = await t.words();
+    expect(after.checklist.map((c: { title: string }) => c.title)).toEqual(["集合の時刻を決める", "折りたたみ傘", "充電ケーブル"]);
+    expect(after.revision).toBe(8);
+  });
+
+  // The same line changed first: nothing of the later save is written, the lines it did not clash on included.
+  for (const list of ["checklist", "budget"] as const) {
+    const id = list === "checklist" ? ["c1", "c2", "c3"] as const : ["b1", "b2", "b3"] as const;
+    // The later member's words, and the earlier one's: a 費用 line changed in its amount or its description alone has changed.
+    const row = (of: string, mine: string) => list === "checklist" ? { id: of, title: mine } : { id: of, title: mine, amount: 100, description: "" };
+    const theirs = (v: any, t: Awaited<ReturnType<typeof members>>) => list === "checklist" ? [{ id: id[0], title: "先の人の題", was: t.was(v, list, id[0]) }] : [{ id: id[0], title: "宿", amount: 99, description: "2泊", was: t.was(v, list, id[0]) }];
+    for (const how of ["change then change", "change then remove", "remove then change", "one of several"] as const) {
+      test(`lines: the same line (${list}, ${how}): 409 with its reason, the list and the version as they were`, async () => {
+        const t = await members(), v = await t.view();
+        const earlier = how === "remove then change" ? t.lines(list, [], [{ id: id[0], was: t.was(v, list, id[0]) }]) : t.lines(list, theirs(v, t));
+        expect((await t.send(v, earlier)).status).toBe(200);
+        const mine = { ...row(id[0], "後の人の題"), was: t.was(v, list, id[0]) };
+        const later = how === "change then remove" ? t.lines(list, [], [{ id: id[0], was: t.was(v, list, id[0]) }])
+          : how === "one of several" ? t.lines(list, [{ ...row(id[1], "ほかの行"), was: t.was(v, list, id[1]) }, row("new", "足した行"), mine], [{ id: id[2], was: t.was(v, list, id[2]) }])
+          : t.lines(list, [mine]);
+        const before = await t.view();
+        expect(await answer(await t.send(v, later))).toEqual(conflict);
+        expect(await t.view()).toEqual(before);
+      });
+    }
+    test(`lines: the same line (${list}): a new line under an id already there is refused; a line already removed is removed again quietly`, async () => {
+      const t = await members(), v = await t.view();
+      const before = await t.view();
+      expect(await answer(await t.send(v, t.lines(list, [row(id[0], "同じ id")])))).toEqual(conflict);
+      expect(await t.view()).toEqual(before);
+      const remove = t.lines(list, [], [{ id: id[0], was: t.was(v, list, id[0]) }]);
+      for (const _ of [1, 2]) expect((await t.send(v, remove)).status).toBe(200);
+      expect((await t.view())[list].map((r: { id: string }) => r.id)).toEqual([id[1], id[2]]);
+    });
+  }
+
+  test("lines: roles: only the owner and editors save lines, and not once sharing has ended or on a page not shown", async () => {
+    const t = await members(), participant = await t.invite("participant"), viewer = await t.invite("viewer"), editor = await t.invite("editor");
+    const v = await t.view();
+    const asks = [
+      t.lines("checklist", [{ id: "c1", title: "x", was: t.was(v, "checklist", "c1") }]), t.lines("checklist", [{ id: "n", title: "x" }]), t.lines("checklist", [], [{ id: "c1", was: t.was(v, "checklist", "c1") }]),
+      t.lines("budget", [{ id: "b1", title: "x", amount: 1, description: "", was: t.was(v, "budget", "b1") }]), t.lines("budget", [{ id: "n", title: "x", amount: 1, description: "" }]), t.lines("budget", [], [{ id: "b1", was: t.was(v, "budget", "b1") }]),
+    ];
+    const refusedAll = async (cookie: string, error: string) => {
+      const before = await t.view();
+      for (const op of asks) expect(await answer(await t.send(before, op, cookie))).toEqual([403, error]);
+      expect(await t.view()).toEqual(before);
+    };
+    await refusedAll(participant, "確定旅程の編集はオーナー・編集者のみです");
+    await refusedAll(viewer, "読み取り専用です");
+    // After the trip a participant adds memories only; the editor still saves lines.
+    const during = now; now = +new Date("2026-09-28T00:00:00Z");
+    await refusedAll(participant, "旅行後は思い出のみ追記できます");
+    expect((await t.send(await t.view(), t.lines("checklist", [{ id: "late", title: "返すもの" }]), editor)).status).toBe(200);
+    now = during;
+    expect((await t.request("/freeze", "POST", { confirm: true }, await stepUp(t.request, t.owner), (await t.words()).revision)).status).toBe(200);
+    await refusedAll(t.owner, "読み取り専用です");
+    const seed = seeded(); seed.spec.navigation = seed.spec.navigation.filter(id => id !== "check" && id !== "budget");
+    const hidden = await members(seed), w = await hidden.view();
+    for (const op of [hidden.lines("checklist", [{ id: "n", title: "x" }]), hidden.lines("budget", [{ id: "n", title: "x", amount: 1, description: "" }])]) expect(await answer(await hidden.send(w, op))).toEqual([403, "このモジュールは無効です"]);
+    expect(await hidden.view()).toEqual(w);
+  });
+
+  test("check: a stale version: a tick lands after another member changed the plan, and that change stays", async () => {
+    const t = await members(), participant = await t.invite("participant"), other = await t.invite("participant");
+    const v = await t.view();
+    expect((await t.send(v, { type: "notes", body: "集合は改札" })).status).toBe(200);
+    expect((await t.send(await t.view(), { type: "drop", id: "walk" })).status).toBe(200);
+    expect((await t.send(v, { type: "check", id: "c1", done: true }, participant)).status).toBe(200);
+    const both = await Promise.all([t.send(v, { type: "check", id: "c2", done: true }, participant), t.send(v, { type: "check", id: "c3", done: true }, other)]);
+    expect(both.map(r => r.status)).toEqual([200, 200]);
+    const doc = await t.words();
+    expect(doc.checklist.map((c: { done: boolean }) => c.done)).toEqual([true, true, true]);
+    expect([doc.notes, doc.items.map((i: { id: string }) => i.id), doc.revision]).toEqual(["集合は改札", ["arrival", "dinner"], 6]);
+  });
+});
+
 describe("who may hand out which invite", () => {
   const roles = ["owner", "editor", "participant", "viewer"] as const;
   // The table (src/cloud-host.ts canIssue): no role hands out one stronger than its own.
@@ -4364,6 +4498,34 @@ describe("rekey", () => {
     const v = await t.read(t.owner.cookie), spec = { ...v.spec, title: await sealField(r.old, t.created.id, 1, "spec", "spec", "title", "古い題") };
     expect((await t.request("/spec", "PATCH", { spec, confirm: true }, t.owner.cookie, v.document.revision)).status).toBe(409);
   });
+  test("lines: an older key: once replaced, the previous generation's ciphertext is refused in put and in was", async () => {
+    now = during;
+    const t = await keyedTrip(), a = await t.hand(t.owner, await t.join());
+    const seal = (key: CryptoKey, gen: number, op: object) => sealOperation(key, t.created.id, gen, op, { suggestions: [] } as never) as Promise<any>;
+    const doc = async () => (await t.read(t.owner.cookie)).document as any;
+    const send = async (op: object) => t.request("/document", "PATCH", op, t.owner.cookie, (await doc()).revision);
+    expect((await send(await seal(t.trip, 1, { type: "budget-lines", put: [{ id: "b1", title: "宿", amount: 1000, description: "" }], remove: [] }))).status).toBe(200);
+    const old = await doc(), r = await rekey(t, t.owner, [t.owner, a]);
+    expect((await r.send()).status).toBe(200);
+    const now2 = await doc(), replaced = [409, { error: "旅行の鍵が替わりました。開き直してください" }];
+    for (const [list, id, words] of [["checklist", "c1", { title: "新しい題" }], ["budget", "b1", { title: "新しい宿", amount: 2000, description: "" }]] as const) {
+      const row = (v: any) => lineOf(list, v[list].find((x: { id: string }) => x.id === id));
+      const older = await seal(r.old, 1, { type: `${list}-lines`, put: [{ id, ...words }, { id: "added", ...words }], remove: [] });
+      const newer = await seal(r.key, 2, { type: `${list}-lines`, put: [{ id, ...words }], remove: [] });
+      for (const op of [
+        { ...older, put: [older.put[1]] },                           // a new line in the older generation
+        { ...older, put: [{ ...older.put[0], was: row(now2) }] },    // only `put` is older
+        { ...newer, put: [{ ...newer.put[0], was: row(old) }] },     // only `was` is older
+        { type: `${list}-lines`, put: [], remove: [{ id, was: row(old) }] },
+      ]) {
+        const res = await send(op);
+        expect([res.status, await res.json()]).toEqual(replaced);
+      }
+      expect(await doc()).toEqual(now2);
+    }
+    const title = (await seal(r.key, 2, { type: "checklist-lines", put: [{ id: "c1", title: "今の鍵の題" }], remove: [] })).put[0];
+    expect((await send({ type: "checklist-lines", put: [{ ...title, was: lineOf("checklist", now2.checklist[0]) }], remove: [] })).status).toBe(200);
+  });
   test("待っている席: a seat the owner could not reach waits again, and takes the present generation by a link", async () => {
     const t = await keyedTrip(), a = await t.hand(t.owner, await t.join()), c = await t.hand(a, await t.join());
     expect((await t.request("/revoke", "POST", { member: a.id, confirm: true }, t.owner.cookie)).status).toBe(200);
@@ -4417,6 +4579,7 @@ const noteKit: DomainKit<NoteSpec, NoteDocument> = {
   refusal: (_, after, now) => +new Date(after.lifecycle.purgeAt) <= now ? "削除期限は今より後にしてください" : undefined,
   exports: { zip: async (_, __, document) => zip({ "note.txt": document.text }), name: () => "note.zip", markdown: (_, d) => d.text, html: (_, d) => `<p>${d.text}</p>` },
   recipe: { text: "メモを書いてください", generate: "メモを書いてください" },
+  itemwise: () => false,
   judge: () => ({ ok: false, reason: "not-json" }),
   apply({ document, role }, input) {
     const op = z.object({ type: z.literal("write"), text: z.string().max(4000) }).strict().parse(input);

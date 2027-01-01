@@ -382,6 +382,9 @@ export async function sealOperation(key: CryptoKey, capsuleId: string, generatio
     // Sealed under the ids as the plain shape reads them, so they open where openTrip looks for them.
     case "checklist": return { type: "checklist", checklist: await Promise.all(op.checklist.map(async c => { const p = shapes.checklist.element.pick({ id: true, title: true }).parse(c); return { id: p.id, title: await f("checklist", p.id, "title", p.title) }; })) };
     case "budget": return { type: "budget", budget: await Promise.all(op.budget.map(async b => { const p = shapes.budget.element.parse(b); return { id: p.id, title: await f("budget", p.id, "title", p.title), amount: await f("budget", p.id, "amount", JSON.stringify(p.amount)), description: await f("budget", p.id, "description", p.description) }; })) };
+    // By lines, only the words of `put` are sealed: `was` is already the ciphertext the screen read, and a removal holds no words.
+    case "checklist-lines": return { ...op, put: await Promise.all(op.put.map(async ({ was, ...c }) => { const p = shapes.checklist.element.pick({ id: true, title: true }).parse(c); return { id: p.id, title: await f("checklist", p.id, "title", p.title), ...(was ? { was } : {}) }; })) };
+    case "budget-lines": return { ...op, put: await Promise.all(op.put.map(async ({ was, ...b }) => { const p = shapes.budget.element.parse(b); return { id: p.id, title: await f("budget", p.id, "title", p.title), amount: await f("budget", p.id, "amount", JSON.stringify(p.amount)), description: await f("budget", p.id, "description", p.description), ...(was ? { was } : {}) }; })) };
   }
 }
 

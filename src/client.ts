@@ -11,6 +11,7 @@ import { boardFiles, exportFiles, pageHtml, pageMarkdown, photoExportFiles, trip
 import { PRF_INPUT, assistSealingKey, b64, unb64, newMemoKey, unwrapMemoKey, wrapMemoKey, wrappingKey, openEntry, sealEntry, privateMarkdown, seal as sealWords, open as openWords, type PlainEntry } from "./private-entries";
 import { generate, REVISE_LIMIT, REVISE_SYSTEM, todayLine } from "./assist";
 import { hostFetch } from "./host-fetch";
+import { lineChanges, lineOf, mergeLines, type Clash, type Listed, type Row } from "./list-lines";
 import { openField, sealField, openPhotoImage, openPhotoLocation, sealPhoto, type PhotoSize, openName, openPoint, sealMove, sealName, sealPoint, openCapsule, openTrip, resealTrip, sealOperation, sealSpec, newSeatKeys, newTripKey, seatPublic, signEdge, unwrapSeatSecret, unwrapTripKey, wrapSeatSecret, wrapTripKey, newLinkSecret, openLinkKey, sealLinkKey, type LinkOwner, acceptRekey, reachableSeats, resealAll, signRekey, signSuccession, verifyEdge, verifySuccession, type KeyedSeat } from "./trip-keys";
 import { privateReviseText, takePrivate, privateDiff } from "./private-revise";
 import { droppable, expiredIn, listedRow, shared, withPasskey, type Joined } from "./joined";
@@ -848,7 +849,8 @@ async function sendOperation(op: unknown) {
 }
 // What the plain check before sealing said: its own Japanese words, or the host's for a plain trip when zod's default is English.
 const plainError = (err: unknown) => { const said = (err as { issues?: Array<{ message: string }> }).issues?.[0]?.message ?? (err as Error).message; return new Error(/[^\x00-\x7f]/.test(said) ? said : "入力内容を確認してください"); };
-// A list one of whose records this browser could not open is not edited as a whole: saving it would drop that record.
+// A list one of whose records this browser could not open is not edited: the form could not show that line. The notes, one
+// text saved whole, would drop what did not open.
 const whole = (kind: "checklist" | "budget" | "notes") => !view.unreadable?.some(u => u.startsWith(`${kind}/`));
 // Every entry of this seat opened with this browser's memo key; without the key, none can be.
 async function openAll() {
@@ -1431,15 +1433,58 @@ const post = (b: HTMLElement) => (b.dataset.list === "comments" ? view.document.
 // Advanced by every dialog drawn: a 招待とメンバー read before another dialog was drawn is no longer the one shown (manage).
 let manageRun = 0;
 function modal(title: string, html: string) { manageRun++; dialog.innerHTML = `<div class="modal-heading"><h2>${e(title)}</h2>${button("閉じる", "close", "quiet")}</div>${html}`; if (!dialog.open) dialog.showModal(); }
-// One line of the checklist or budget form. Lines are added and removed on the page; the whole list is sent when saved.
-function listRow(kind: "checklist" | "budget", row: { id: string; title: string; amount?: number; description?: string }) {
+// One line of the checklist or budget form. Lines are added and removed on the page; only those changed are sent when saved.
+// `clash`: another member changed or removed this line first, said under it (src/list-lines.ts).
+function listRow(kind: "checklist" | "budget", row: Row, clash?: Clash) {
   const title = `<input name="title" aria-label="${kind === "budget" ? "題" : "項目"}" maxlength="160" value="${e(row.title)}">`, remove = button("削除", "remove-row", "quiet", `type="button" aria-label="${e(row.title || "この行")}を削除"`);
-  return kind === "checklist" ? `<div class="list-row" data-row data-id="${e(row.id)}">${title}${remove}</div>`
-    : `<div class="list-row budget" data-row data-id="${e(row.id)}">${title}<input name="amount" type="number" inputmode="numeric" min="0" max="100000000" step="1" aria-label="金額（円）" placeholder="円" value="${row.amount ?? ""}">${remove}<input name="description" aria-label="説明" maxlength="4000" placeholder="説明" value="${e(row.description ?? "")}"></div>`;
+  const held = `data-row data-id="${e(row.id)}"`, marked = clash ? " clash" : "", note = clash ? `<p class="list-note">${e(clashNote(kind, row, clash))}</p>` : "";
+  return (kind === "checklist" ? `<div class="list-row${marked}" ${held}>${title}${remove}</div>`
+    : `<div class="list-row budget${marked}" ${held}>${title}<input name="amount" type="number" inputmode="numeric" min="0" max="100000000" step="1" aria-label="金額（円）" placeholder="円" value="${row.amount ?? ""}">${remove}<input name="description" aria-label="説明" maxlength="4000" placeholder="説明" value="${e(row.description ?? "")}"></div>`) + note;
 }
-function listForm(kind: "checklist" | "budget") {
-  const rows = kind === "checklist" ? view.document.checklist.map(c => listRow(kind, c)) : view.document.budget.map(b => listRow(kind, b));
-  modal(kind === "checklist" ? "準備リストを編集" : "費用メモを編集", `<form data-form="${kind}"><div data-rows>${rows.join("")}</div>${button("＋ 行を足す", "add-row", "secondary", 'type="button"')}<p class="muted">何も入れていない行は保存されません。</p><button class="primary">保存する</button></form>`);
+// What is said under such a line: its present words. A budget line's description is said too when it is not what the input
+// holds, so that nothing the next save writes over goes unseen.
+function clashNote(kind: "checklist" | "budget", row: Row, { kind: how, theirs }: Clash) {
+  if (how === "gone") return "別の人が消しました。保存すると、もう一度足します。";
+  const now = kind === "checklist" ? theirs!.title : `${theirs!.title} ¥${theirs!.amount!.toLocaleString("ja")}`;
+  if (how === "kept") return `別の人が「${now}」に直したので、消していません。消すなら、もう一度「削除」を押してください。`;
+  const more = kind === "budget" && theirs!.description !== row.description ? `（説明：${theirs!.description || "なし"}）` : "";
+  return `別の人が「${now}」${more}に直しました。`;
+}
+// The lines of one list as this page has them: the plain words, each with what the host keeps of it (`was`, src/list-lines.ts).
+function linesNow(kind: "checklist" | "budget"): Listed[] {
+  const kept = (sealedNow?.document ?? view.document)[kind];
+  return view.document[kind].map(r => ({ id: r.id, title: r.title, ...("amount" in r ? { amount: r.amount, description: r.description } : {}), was: lineOf(kind, kept.find(k => k.id === r.id)!) }));
+}
+// The lines the open form is compared against: as read when it was opened, then as read again after a refused save.
+let listed: Listed[] = [];
+function listForm(kind: "checklist" | "budget") { listed = linesNow(kind); drawList(kind, listed); }
+function drawList(kind: "checklist" | "budget", rows: Row[], clashes: Clash[] = []) {
+  modal(kind === "checklist" ? "準備リストを編集" : "費用メモを編集", `<form data-form="${kind}"><div data-rows>${rows.map(r => listRow(kind, r, clashes.find(c => c.id === r.id))).join("")}</div>${button("＋ 行を足す", "add-row", "secondary", 'type="button"')}<p class="muted">何も入れていない行は保存されません。</p><button class="primary">保存する</button></form>`);
+}
+// Only the changed lines are sent, and the host writes none when one of them was changed or removed since. The trip is then
+// read again and what was typed is laid over it (mergeLines): with a clash the form says so and waits for another press,
+// without one it is sent once more (`again`).
+async function saveLines(kind: "checklist" | "budget", rows: Row[], again = false): Promise<void> {
+  const change = lineChanges(listed, rows);
+  if (!change.put.length && !change.remove.length) { dialog.close(); if (again) notice("保存しました。"); return; }
+  const asked = loads;
+  try { await sendOperation({ type: `${kind}-lines`, ...change }); }
+  catch (err) {
+    // A replaced trip key: api() has read the trip again already, and its error holds no status.
+    const { status } = err as { status?: number }, read = loads !== asked;
+    if (status !== 409 && !(status === undefined && read)) throw err;
+    if (!read) await load();
+    // Nothing to lay it over: the form was closed or replaced meanwhile, or the trip no longer opens here.
+    if (locked || !dialog.open || !dialog.querySelector(`form[data-form="${kind}"]`)) throw err;
+    const merged = mergeLines(listed, rows, linesNow(kind));
+    listed = merged.base; drawList(kind, merged.rows, merged.clashes);
+    if (merged.clashes.length) throw new Error("同じ行を別の人が先に変えました。印の付いた行を確かめて、もう一度保存してください。");
+    if (again) throw err;
+    const button = dialog.querySelector<HTMLButtonElement>("form button.primary")!; button.disabled = true;
+    try { await saveLines(kind, merged.rows, true); } finally { button.disabled = false; }
+    return;
+  }
+  dialog.close(); await reload(); notice("保存しました。");
 }
 async function mutate(body: unknown) { await sendOperation(body); dialog.close(); await reload(); notice("保存しました。"); }
 // Reordering a day: any `[data-item]` row inside a `[data-order-day]` container moves by its `[data-drag]` grip, whatever the row looks like.
@@ -1649,7 +1694,7 @@ document.addEventListener("click", async event => {
     if (action === "edit-budget") listForm("budget");
     if (action === "add-row") { const rows = b.closest("form")!.querySelector("[data-rows]")!, kind = b.closest<HTMLFormElement>("form")!.dataset.form as "checklist" | "budget";
       rows.insertAdjacentHTML("beforeend", listRow(kind, { id: crypto.randomUUID(), title: "" })); rows.querySelector<HTMLInputElement>("[data-row]:last-child input")!.focus(); }
-    if (action === "remove-row") b.closest("[data-row]")!.remove();
+    if (action === "remove-row") { const row = b.closest("[data-row]")!; if (row.nextElementSibling?.matches(".list-note")) row.nextElementSibling.remove(); row.remove(); }
     if (action === "notes") modal("旅のメモ", `<form data-form="notes"><textarea name="body" rows="10" maxlength="4000">${e(view.document.notes)}</textarea><button class="primary">保存する</button></form>`);
     if (action === "promote") modal("候補を旅程へ追加", `<form data-form="promote" data-id="${b.dataset.id}"><label>追加する日<select name="day">${days().map(d => `<option value="${d}">${dateLabel(d)}</option>`).join("")}</select></label><p>「決定」の予定として追加します。候補の本文はメモに残ります。</p><button class="primary">旅程へ追加</button></form>`);
     if (action === "rewrite-post") modal("投稿を直す", `<form data-form="rewrite" data-list="${b.dataset.list}" data-id="${b.dataset.id}"><label>本文<textarea name="body" required maxlength="4000" rows="6">${e(post(b)?.body ?? "")}</textarea></label><button class="primary">保存する</button></form>`);
@@ -1868,8 +1913,7 @@ document.addEventListener("submit", async event => {
         .filter(r => ["title", "amount", "description"].some(n => r.value(n)));
       if (rows.some(r => !r.value("title"))) throw new Error("題の無い行があります。題を入れるか、行を削除してください");
       if (form.dataset.form === "budget" && rows.some(r => !r.value("amount"))) throw new Error("金額の無い行があります。金額を入れてください（0 円でもかまいません）");
-      if (form.dataset.form === "checklist") await mutate({ type: "checklist", checklist: rows.map(r => ({ id: r.id, title: r.value("title") })) });
-      else await mutate({ type: "budget", budget: rows.map(r => ({ id: r.id, title: r.value("title"), amount: Number(r.value("amount")), description: r.value("description") })) });
+      await saveLines(form.dataset.form, rows.map(r => ({ id: r.id, title: r.value("title"), ...(form.dataset.form === "budget" ? { amount: Number(r.value("amount")), description: r.value("description") } : {}) })));
     }
     if (form.dataset.form === "promote") await mutate({ type: "promote", id: form.dataset.id, day: f.day });
     if (form.dataset.form === "item") {

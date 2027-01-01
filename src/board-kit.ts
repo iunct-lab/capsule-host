@@ -3,7 +3,7 @@
 import { z } from "zod";
 import { refuse, type DomainKit } from "./kit";
 import { boardOperationSchema, boardSealedOperationSchema, stateOfBoard, validateBoard, validateBoardSealed, type BoardSpec, type BoardDocument, type SealedBoardSpec, type SealedBoardDocument } from "./board-schema";
-import { applyShared, rekeyedPosts } from "./trip-kit";
+import { applyShared, itemwise, rekeyedPosts } from "./trip-kit";
 import { refusal } from "./revise";
 import { boardFiles, pageHtml, pageMarkdown, zip } from "./export";
 import { boardRecipe } from "./recipe";
@@ -38,6 +38,7 @@ export const boardKit: DomainKit<BoardSpec | SealedBoardSpec, BoardDocument | Se
     const { spec, document } = taken.value as { spec: unknown; document: unknown };
     return { ...checked, trip: { spec, document } };
   },
+  itemwise,
   apply(asked, input) {
     const op = asked.sealed ? boardSealedOperationSchema.parse(input) : boardOperationSchema.parse(input), doc = asked.document;
     applyShared(asked, op, doc);

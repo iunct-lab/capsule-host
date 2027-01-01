@@ -67,7 +67,7 @@ CLI（運用者の IAM）から発行するとき:
 
 ## ローカル開発
 
-bun 1.4.3 以上が要ります（型検査に `bun --check` を使います。古い bun では `bun run typecheck` が止まります）。
+bun 1.4.5 以上が要ります（型検査に `bun --check` を使います。古い bun では `bun run dev`・`bun run build`・`bun run typecheck` が止まります）。
 
 ```sh
 bun install --frozen-lockfile

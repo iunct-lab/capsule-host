@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { fakeAuthenticator, handKey, sealedRequests, sealedTrip, testTrip, tripDay, type CapsuleRequest } from "./test-fixture";
+import { fakeAuthenticator, handKey, linesScene, sealedRequests, sealedTrip, testTrip, tripDay, type CapsuleRequest } from "./test-fixture";
 import { localDay } from "./schema";
 
 // Uses a disposable capsule on an already-running local host; never prints capability links/cookies.
@@ -28,8 +28,11 @@ async function stepUp() {
 // step of handing out): then `request` seals what is written to the trip and opens what is read from it, as a browser holding
 // the trip key does (src/test-fixture.ts sealedTrip, sealedRequests). The owner has just checked with its passkey.
 let receive: (cookie: string) => Promise<string> = async cookie => cookie;
+// The capsule as the host keeps it, its words still sealed.
+let kept: CapsuleRequest;
 async function sealAfterClaim() {
   const plain = request, base = api(""), under: CapsuleRequest = (p = "", m = "GET", b?, c = owner, r = 1, s = origin) => plain(base + p, m, b, c, r, s);
+  kept = under;
   const seal = await sealedTrip(under, capsuleId, owner), sealed = sealedRequests(under, capsuleId, seal);
   // A member reads and writes once its seat holds the trip key, handed from the owner's (the codes compared by the two screens).
   // The giver's passkey check is this script's own (its authenticator, not the fixture's), and made again only once the last one
@@ -108,7 +111,7 @@ try {
   for (const op of [{ type: "checklist", checklist: [] }, { type: "budget", budget: [] }, { type: "rewrite", list: "suggestions", id: "x", body: "x" }, { type: "remove", list: "comments", id: "x" }]) assert.equal((await request(api("/document"), "PATCH", op, participant)).status, 403);
   assert.equal((await request(api("/document"), "PATCH", { type: "check", id: "c3", done: true }, owner, 1, "https://evil.example")).status, 403);
   assert.equal((await request(api("/document"), "PATCH", { type: "check", id: "c3", done: true }, participant)).status, 200);
-  assert.equal((await request(api("/document"), "PATCH", { type: "check", id: "c3", done: false }, owner)).status, 409);
+  assert.equal((await request(api("/document"), "PATCH", { type: "notes", body: "古い版からの書き込み" }, owner)).status, 409);
   // The host keeps the trip's words sealed and makes no ZIP of them: the owner's browser does (the host has no export, 404).
   assert.equal((await request(api("/export"))).status, 404);
   // A member's own entry is read back by that member only: not in the owner's trip. It moves no revision. The words
@@ -170,9 +173,11 @@ try {
   const once = (await ideas()).find(p => p.body === "追加する候補")!.id, promote = async () => (await request(api("/document"), "PATCH", { type: "promote", id: once, day: d0 }, owner, await rev())).status;
   assert.equal(await promote(), 200); await assert.rejects(promote(), /追加済み/);
   assert.ok((await (await request(api(""))).json()).document.items.some((i: { description?: string }) => i.description === "追加する候補"));
+  // A tick and a save of the 準備 list or 費用メモ by lines ask for no version; a line changed first is refused.
+  await linesScene((path = "", method, body, cookie, revision, source) => request(api(path), method, body, cookie, revision, source), kept!, { editor, participant });
   assert.equal((await request(api("/revoke"), "POST", { id: g.grantId, confirm: true })).status, 200);
   assert.equal((await request(api(""), "GET", undefined, participant)).status, 401);
-  console.log("HTTP verification passed, on a trip its owner sealed right after claiming the seat (each member reading it once its seat holds the key): assets, a retried publish (one trip, a fresh owner link while the seat is free), sessions, permissions, the owner's history of invites by id (not the editor's), an editor's own viewer invites (another role refused, issued, listed, named in the owner's list, revoked by it and not by a participant), Origin, revision conflicts, the host making no ZIP and revising nothing (404: the browser's in a sealed trip), reordering a day (the host's time a placeholder; an item without a time given one), the 準備 list and 費用メモ changed by the owner (not by a participant), a participant's 候補 rewritten and removed by the owner (not by the participant) and promoted once, revocation, a passkey check before the owner's important actions (sealing first), a member's own entry read back by that member only (not in the owner's trip), a footprint left by a participant once a minute (not by a viewer) and read by every member.");
+  console.log("HTTP verification passed, on a trip its owner sealed right after claiming the seat (each member reading it once its seat holds the key): assets, a retried publish (one trip, a fresh owner link while the seat is free), sessions, permissions, the owner's history of invites by id (not the editor's), an editor's own viewer invites (another role refused, issued, listed, named in the owner's list, revoked by it and not by a participant), Origin, revision conflicts, the host making no ZIP and revising nothing (404: the browser's in a sealed trip), a tick and saves by lines from an old version (both stay; the same line changed first is 409 and writes nothing; a participant saves no lines), reordering a day (the host's time a placeholder; an item without a time given one), the 準備 list and 費用メモ changed by the owner (not by a participant), a participant's 候補 rewritten and removed by the owner (not by the participant) and promoted once, revocation, a passkey check before the owner's important actions (sealing first), a member's own entry read back by that member only (not in the owner's trip), a footprint left by a participant once a minute (not by a viewer) and read by every member.");
 } finally {
   for (const url of unredeemed.reverse()) { if (!capsuleId || owner) break; try { owner = await login(url); } catch { /* replaced by the retry */ } }
   if (capsuleId && owner) { await stepUp(); const purged = await request(api("/purge"), "POST", { title: "HTTP動作確認用（自動削除）" }); assert.equal(purged.status, 200); assert.equal((await request(api(""))).status, 410); console.log("Disposable test capsule removed; subsequent access returns 410."); }

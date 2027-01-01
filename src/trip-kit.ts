@@ -7,6 +7,7 @@ import { refuse, type DomainKit, type Asked } from "./kit";
 import { localDay } from "./fields";
 import { validate, validateSealed, untimed, stateOf, operationSchema, sealedOperationSchema, sealedSpecSchema, sealedDocumentSchema, type Spec, type Document, type SealedSpec, type SealedDocument, type Operation, type SealedOperation } from "./schema";
 import { exportFiles, tripHtml, tripMarkdown, zip } from "./export";
+import { lineOf } from "./list-lines";
 import { refusal, reviseText, reviseTrip, undoTrip, unpromote, same, type Previous } from "./revise";
 import { recipe } from "./recipe";
 import { check } from "./validate";
@@ -47,6 +48,26 @@ function retime<T extends Placed>(items: T[], index: number, timezone: string): 
 }
 
 
+// The requests that find a clash by themselves, so the host asks no version of the whole document for them (DomainKit.itemwise):
+// a tick is one of two values, and a save by lines compares each line with what its screen saw.
+export const itemwise = (input: unknown) => ["check", "checklist-lines", "budget-lines"].includes((input as { type?: string } | null)?.type!);
+
+// The lines of one list after a save by lines: removals first, then additions and changes, on a copy, so that a single line
+// another member changed or removed since (`was`, src/list-lines.ts) refuses the whole save. A changed line keeps its place
+// and its check; removing a line already gone is nothing to do. A sealed line is compared as the ciphertext it is kept as.
+type Line = { id: string; title: string; amount?: number | string; description?: string; done?: boolean };
+function saveLines(list: "checklist" | "budget", kept: Line[], put: Array<Line & { was?: string[] }>, remove: Array<{ id: string; was: string[] }>) {
+  const rows = [...kept], at = (id: string) => rows.findIndex(x => x.id === id);
+  const clash = () => refuse(409, "同じ行を別の人が先に変えました。再読込して内容を確認し、もう一度操作してください");
+  for (const r of remove) { const i = at(r.id); if (i < 0) continue; if (!same(lineOf(list, rows[i]!), r.was)) clash(); rows.splice(i, 1); }
+  for (const { was, ...line } of put) {
+    const i = at(line.id);
+    if (!was) { if (i >= 0) clash(); rows.push(list === "checklist" ? { ...line, done: false } : line); }
+    else { if (i < 0 || !same(lineOf(list, rows[i]!), was)) clash(); rows[i] = { ...rows[i], ...line }; }
+  }
+  return rows;
+}
+
 // What a member's request does to the records every kind holds (posts, checks, notes, the budget), plain or sealed, and who
 // may ask it: the trip's items are tripKit's alone. A board (src/board-kit.ts) brings only these; `suggestion` is what a new
 // suggestion holds besides the post (a trip's is not yet promoted).
@@ -54,9 +75,9 @@ export type SharedDoc = Omit<Doc, "items" | "suggestions"> & { suggestions: Arra
 export function applyShared({ spec, role, state, seat, now }: Pick<Asked<{ modules: Array<{ id: string; kind: string }>; navigation: string[]; collaboration: Spec["collaboration"] }, unknown>, "spec" | "role" | "state" | "seat" | "now">, op: Operation | SealedOperation, doc: SharedDoc, suggestion: { promoted?: false } = {}) {
   const editor = role === "owner" || role === "editor";
   if (state === "reflection" && !editor && op.type !== "reflect") refuse(403, "旅行後は思い出のみ追記できます");
-  if (!editor && ["item", "promote", "notes", "include", "move", "checklist", "budget", "rewrite", "remove", "drop"].includes(op.type)) refuse(403, "確定旅程の編集はオーナー・編集者のみです");
+  if (!editor && ["item", "promote", "notes", "include", "move", "checklist", "budget", "checklist-lines", "budget-lines", "rewrite", "remove", "drop"].includes(op.type)) refuse(403, "確定旅程の編集はオーナー・編集者のみです");
   if (!editor && ((op.type === "suggest" && !spec.collaboration.participantSuggestions) || (op.type === "comment" && !spec.collaboration.participantComments) || (op.type === "check" && !spec.collaboration.participantChecklist))) refuse(403, "この操作は許可されていません");
-  const kinds: Record<string, string> = { check: "checklist", suggest: "suggestion-board", comment: "suggestion-board", reflect: "reflection", include: "reflection", item: "day-timeline", promote: "suggestion-board", notes: "notes", move: "day-timeline", checklist: "checklist", budget: "budget", rewrite: "suggestion-board", remove: "suggestion-board", drop: "day-timeline" };
+  const kinds: Record<string, string> = { check: "checklist", suggest: "suggestion-board", comment: "suggestion-board", reflect: "reflection", include: "reflection", item: "day-timeline", promote: "suggestion-board", notes: "notes", move: "day-timeline", checklist: "checklist", budget: "budget", "checklist-lines": "checklist", "budget-lines": "budget", rewrite: "suggestion-board", remove: "suggestion-board", drop: "day-timeline" };
   if (!spec.modules.some(m => m.kind === kinds[op.type] && spec.navigation.includes(m.id))) refuse(403, "このモジュールは無効です");
   if (op.type === "check") { const t = doc.checklist.find(x => x.id === op.id); if (!t) refuse(404, "項目が見つかりません"); t.done = op.done; }
   // A sealed post keeps the id its words were sealed against, and the seat that wrote it.
@@ -76,6 +97,8 @@ export function applyShared({ spec, role, state, seat, now }: Pick<Asked<{ modul
   // A check stays with its item through a rename; an item new to the list comes in unchecked.
   if (op.type === "checklist") doc.checklist = op.checklist.map(x => ({ ...x, done: doc.checklist.find(o => o.id === x.id)?.done ?? false }));
   if (op.type === "budget") doc.budget = op.budget;
+  if (op.type === "checklist-lines") doc.checklist = saveLines("checklist", doc.checklist, op.put, op.remove) as SharedDoc["checklist"];
+  if (op.type === "budget-lines") doc.budget = saveLines("budget", doc.budget, op.put, op.remove) as SharedDoc["budget"];
 }
 
 // The capsule as it stands, sealed again under a new key (DomainKit.sealed.rekeyed): the same records in each of `lists`, a post
@@ -116,6 +139,7 @@ export const tripKit: DomainKit<TripSpec, TripDocument> = {
     const { spec, document } = taken.value as { spec: unknown; document: unknown };
     return { ...checked, trip: { spec, document } };
   },
+  itemwise,
   apply(asked, input) {
     const { spec, document, created, sealed, now } = asked;
     // A sealed trip's records arrive as ciphertext (docs/ephemeral-trip-capsule.md「5.2 暗号化するもの・平文に残すもの」): the roles are checked by the kind of

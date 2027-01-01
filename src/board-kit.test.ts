@@ -81,6 +81,36 @@ test("a member's request does to a board what it does to a trip's same page, by 
   expect(refused(() => boardKit.apply(asked("owner", hidden), { type: "notes", body: "x" }))).toMatchObject({ status: 403, message: "このモジュールは無効です" });
 });
 
+test("a board saves its lists line by line: by role, a clash writes nothing, plain and sealed", async () => {
+  const conflict = { status: 409, message: "同じ行を別の人が先に変えました。再読込して内容を確認し、もう一度操作してください" };
+  const b = testBoard();
+  b.document.checklist = [{ id: "a", title: "Aさん", done: true }, { id: "b", title: "Bさん", done: false }];
+  b.document.budget = [{ id: "fee", title: "会費", amount: 3000, description: "" }];
+  const owner = asked("owner", b);
+  boardKit.apply(owner, { type: "checklist-lines", put: [{ id: "a", title: " Aさん（出席） ", was: ["Aさん"] }, { id: "c", title: "Cさん" }], remove: [{ id: "b", was: ["Bさん"] }] });
+  boardKit.apply(owner, { type: "budget-lines", put: [{ id: "fee", title: "会費", amount: 3500, description: "飲み物込み", was: ["会費", "3000", ""] }], remove: [{ id: "gone", was: ["x", "1", ""] }] });
+  expect(owner.document).toMatchObject({ revision: 3, checklist: [{ id: "a", title: "Aさん（出席）", done: true }, { id: "c", title: "Cさん", done: false }], budget: [{ id: "fee", amount: 3500, description: "飲み物込み" }] });
+  const kept = structuredClone(owner.document);
+  for (const op of [
+    { type: "checklist-lines", put: [{ id: "n", title: "足す" }, { id: "a", title: "x", was: ["Aさん"] }], remove: [{ id: "c", was: ["Cさん"] }] },
+    { type: "checklist-lines", put: [{ id: "a", title: "x" }], remove: [] },
+    { type: "checklist-lines", put: [], remove: [{ id: "c", was: ["違う題"] }] },
+    { type: "budget-lines", put: [{ id: "fee", title: "会費", amount: 1, description: "", was: ["会費", "3000", ""] }], remove: [] },
+  ]) expect(refused(() => boardKit.apply(owner, op))).toMatchObject(conflict);
+  expect(owner.document).toEqual(kept);
+  for (const op of [{ type: "checklist-lines", put: [], remove: [] }, { type: "budget-lines", put: [], remove: [] }])
+    expect(refused(() => boardKit.apply(asked("participant", structuredClone(b)), op))).toMatchObject({ status: 403, message: "確定旅程の編集はオーナー・編集者のみです" });
+  for (const type of ["check", "checklist-lines", "budget-lines"]) expect(boardKit.itemwise({ type })).toBe(true);
+  for (const input of [{ type: "checklist" }, { type: "budget" }, { type: "notes" }, {}, null, "check"]) expect(boardKit.itemwise(input)).toBe(false);
+  // Sealed: `was` is the ciphertext the board is kept with.
+  const key = await newTripKey(), sealed = await sealTrip(key, "board-a", 1, testBoard()), mine: Asked<BoardSpec, BoardDocument> = { ...asked("editor"), document: structuredClone(sealed.document) as never, spec: sealed.spec as never, sealed: true };
+  const title = mine.document.checklist[0]!.title;
+  const op = await sealOperation(key, "board-a", 1, { type: "checklist-lines", put: [{ id: "a", title: "Aさん（欠席）", was: [title] }], remove: [] }, testBoard().document);
+  boardKit.apply(mine, op);
+  expect(await openField(key, "board-a", "checklist", "a", "title", mine.document.checklist[0]!.title)).toBe("Aさん（欠席）");
+  expect(refused(() => boardKit.apply(mine, op))).toMatchObject(conflict);
+});
+
 test("a board has no items: adding, moving and promoting one are refused", () => {
   const board = testBoard();
   board.document.suggestions.push({ id: "s1", author: "A", body: "土曜", createdAt: new Date(now).toISOString() });

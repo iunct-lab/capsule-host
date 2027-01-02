@@ -19,6 +19,9 @@ const local = isLoopback(origin);
 if (local && hostname !== "127.0.0.1" && hostname !== "::1") throw new Error("ローカルプレビューはループバックでのみ起動できます");
 const build = await Bun.build({ entrypoints: [`${root}/src/client.ts`], target: "browser", minify: true, define: { "process.env.CAPSULE_SRC": JSON.stringify("local") } });
 if (!build.success) throw new Error(build.logs.join("\n"));
+// The service worker that keeps the page's files for when this Host is out of reach (src/sw.ts).
+const swBuild = await Bun.build({ entrypoints: [`${root}/src/sw.ts`], target: "browser", format: "esm", minify: true });
+if (!swBuild.success) throw new Error(swBuild.logs.join("\n"));
 // The footprint map's parts, apart from app.js as on AWS (aws/build.ts).
 const mapBuild = await Bun.build({ entrypoints: [`${root}/src/map.ts`], target: "browser", format: "esm", minify: true });
 if (!mapBuild.success) throw new Error(mapBuild.logs.join("\n"));
@@ -26,6 +29,7 @@ const assets = new Map([
   ["/index.html", { body: readFileSync(`${root}/src/index.html`, "utf8"), type: "text/html; charset=utf-8" }],
   ["/app.js", { body: await build.outputs[0]!.text(), type: "text/javascript; charset=utf-8" }],
   ["/app.css", { body: readFileSync(`${root}/src/style.css`, "utf8"), type: "text/css; charset=utf-8" }],
+  ["/sw.js", { body: await swBuild.outputs[0]!.text(), type: "text/javascript; charset=utf-8" }],
   ["/map.js", { body: await mapBuild.outputs[0]!.text(), type: "text/javascript; charset=utf-8" }],
   ["/maplibre-worker.mjs", { body: readFileSync(`${root}/node_modules/maplibre-gl/dist/maplibre-gl-worker.mjs`, "utf8"), type: "text/javascript; charset=utf-8" }],
   ["/icon.svg", { body: readFileSync(`${root}/src/icon.svg`, "utf8"), type: "image/svg+xml" }],

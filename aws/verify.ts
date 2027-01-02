@@ -126,6 +126,9 @@ try {
   // The browser revalidates the page files on every open, so a deploy is not hidden behind a previous app.js; the API is never stored.
   assert.equal(page.headers.get("Cache-Control"), "no-cache");
   for (const path of ["/c/00000000000000000000000000000000", "/app.js", "/app.css"]) { const r = await request(path); assert.equal(r.status, 200, path); assert.equal(r.headers.get("Cache-Control"), "no-cache", path); }
+  // The service worker is revalidated like them, so a new one reaches a browser on its next open, and runs under the page's CSP.
+  const worker = await request("/sw.js"); assert.equal(worker.status, 200, "/sw.js"); assert.match(worker.headers.get("Content-Type")!, /javascript/);
+  assert.equal(worker.headers.get("Cache-Control"), "no-cache", "/sw.js"); assert.equal(worker.headers.get("Content-Security-Policy"), page.headers.get("Content-Security-Policy"), "/sw.js");
   assert.equal((await request("/v1/account", "GET", undefined, "")).headers.get("Cache-Control"), "no-store");
   // An answer CloudFront writes itself on /v1/* (plain http is refused) carries the API policy's headers (ApiSecurityHeaders).
   const plain = await refusedByHost.fetch(origin.replace(/^https:/, "http:") + "/v1/account", { redirect: "manual" });

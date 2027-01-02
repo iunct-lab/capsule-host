@@ -24,6 +24,7 @@ import { itemAt, linkPhotos, photoDays, photoInstant, photoPlace, photosPageShow
 import { inspectJpeg, readExif, PHOTO_LIMITS } from "./media";
 import { firstPage, story, type StoryEntry } from "./story";
 import { offerAfterFailure, passiveReturn, passiveSupported } from "./passive-return";
+import { afterRead, keepable, trimmed, usable, type Kept } from "./offline";
 import { FALLBACK_NOTICE, fallbackExtension, fallbackScreen, isFallbackError, isFallbackPage, refusedFallbackUrl } from "./passkey-fallback";
 const e = (s: string) => s.replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 
@@ -43,6 +44,9 @@ type View = { id?: string; spec: Spec | BoardSpec; document: Document | BoardDoc
 type SeatKey = { x25519: string; ed25519: string; generation: number; wrapped: string; ephemeral: string; secret?: { x25519: string; ed25519: string; passkey: string }; edges?: Array<{ seat: string; signature: string }>; since?: KeyedSeat["since"]; rekey?: { seat: string; signature: string } };
 // `loads`: how many times this page has read the trip (load()), for the 20-second refresh to tell an answer older than one read since.
 let view: View, tab = "days", opened = false, selectedDay = "", diaryDay = "", editingDiaryId = "", stale = false, loads = 0;
+// `offline`: when the copy on the page was read, while the page shows the kept one (openKept): it is read only. `keptAt`: when the
+// trip last read was kept for that, none when it was not.
+let offline: number | undefined, keptAt: number | undefined;
 // The footprint map's narrowing: one day (in the trip's zone) and one member (`by`), "" for all.
 let mapDay = "", mapBy = "";
 // What the footprints page shows (#646): the plans with a place on the map, the footprints, or both. Not kept past the page.
@@ -110,6 +114,8 @@ async function api(action = "", method = "GET", body?: unknown, revision = view?
   const url = action.startsWith("/") ? action : `/v1/c/${id}/${action}`.replace(/\/$/, "");
   // ui=2: this screen draws a sealed trip and seals one at first; the host asks an older screen to reload (docs/design/trip-e2e.md §5).
   const kept = keep ? keptAs(url, method) : undefined;
+  // The last stop for a change while the kept copy is shown: the buttons are not drawn, and nothing but a read leaves.
+  if (offline && method !== "GET") throw new Error("圏外です。つながってから操作してください");
   const res = await hostFetch(url.startsWith("/v1/c/") ? `${url}${url.includes("?") ? "&" : "?"}ui=2` : url, { method, headers: { ...(body !== undefined ? { "Content-Type": "application/json" } : {}), ...(revision !== undefined ? { "If-Match": `"${revision}"` } : {}) }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) }).catch(err => { if (kept) noteFailed(kept, err); throw err; });
   if (res.status === 428 && !retried) {
     try { await (url.startsWith("/v1/c/") ? stepUp() : creatorCheck()); } catch (err) {
@@ -127,6 +133,8 @@ async function api(action = "", method = "GET", body?: unknown, revision = view?
     // A body that is not JSON (a gateway's 502/504 page, an edge's 429) is kept with its status. The error carries it only from 500
     // up: 401/404/410 here lead to the join screen or to forgetting the trip's keys, which only the host's answer may.
     const data = await res.json().catch(err => { if (kept) noteFailed(kept, err, res.status); throw res.status >= 500 ? Object.assign(err as Error, { status: res.status }) : err; }); if (res.status === 409) stale = true;
+    // The host says the seat or the trip is gone: its kept copy goes at once, on whichever read hears it.
+    if (method === "GET" && url === `/v1/c/${id}` && afterRead(res.status) === "drop") await dropTrip(id!);
     // The owner replaced the trip key meanwhile: what this page sealed is of the older generation (spec「5.5 旅行の鍵を替える」). Read again to take the new one.
     if (res.status === 409 && data.error === "旅行の鍵が替わりました。開き直してください" && id) { await reload(); throw new Error("旅行の鍵が替わりました。もう一度保存してください"); }
     const failure = Object.assign(new Error(data.error ?? "通信に失敗しました"), { status: res.status, gone: data.seat === "gone", ...(data.pending ? { pending: true, code: data.code as string } : {}) });
@@ -153,6 +161,7 @@ const passkeyCannotRead = "このパスキーでは読めませんでした。�
 // opened from, so a key from before a re-invite (another seat, another wrapped key) is never used. Kept in memory as well, for a
 // browser that has no IndexedDB (private browsing): there it lasts as long as the page. Both this and the seat's keys below go
 // with the trip's row when the seat or the trip is gone, or the trip is past its deletion (forgetTrip).
+// The kept copy of the trip (`trip:<trip>`, src/offline.ts) is in the same store and also goes on signing out.
 let held: { trip: string; wrapped: string; key: CryptoKey } | undefined;
 function keyStore<T>(mode: IDBTransactionMode, use: (store: IDBObjectStore) => IDBRequest<T>) {
   return new Promise<T>((resolve, reject) => {
@@ -160,8 +169,9 @@ function keyStore<T>(mode: IDBTransactionMode, use: (store: IDBObjectStore) => I
     opened.onupgradeneeded = () => opened.result.createObjectStore("private-keys");
     opened.onerror = () => reject(opened.error);
     // A transaction or a put can also throw (a key the store cannot clone, a closing database): that rejects too, so the caller
-    // falls back to the copy in memory instead of waiting for ever.
-    opened.onsuccess = () => { const db = opened.result; try { const r = use(db.transaction("private-keys", mode).objectStore("private-keys")); r.onsuccess = () => { db.close(); resolve(r.result); }; r.onerror = () => { db.close(); reject(r.error); }; } catch (err) { db.close(); reject(err); } };
+    // falls back to the copy in memory instead of waiting for ever. Done only once the transaction is: a write the browser
+    // gives up after taking it (a full disk) is a failed one.
+    opened.onsuccess = () => { const db = opened.result; try { const t = db.transaction("private-keys", mode), r = use(t.objectStore("private-keys")); t.oncomplete = () => { db.close(); resolve(r.result); }; t.onabort = () => { db.close(); reject(t.error ?? r.error); }; } catch (err) { db.close(); reject(err); } };
   });
 }
 async function memoKey(): Promise<CryptoKey | undefined> {
@@ -252,7 +262,8 @@ async function openTripKey() {
   tripKey = await unwrapTripKey(k.wrapped, k.ephemeral, secret.x25519, id!, k.generation).catch(err => { noteFailed("key-open-failed", err); return undefined; });
   if (!tripKey) return;
   tripKeyFrom = `${id}/${k.x25519}/${k.wrapped}`;
-  if (kept && kept.generation !== k.generation) await keepGeneration(k.generation);
+  // A kept copy may be of an older generation than this browser has taken since: the record is not set back to it.
+  if (!offline && kept && kept.generation !== k.generation) await keepGeneration(k.generation);
 }
 // A key made extractable only to be wrapped is read back as one that cannot be taken out.
 const sealedAway = async (key: CryptoKey, alg: "X25519" | "Ed25519", usages: KeyUsage[]) => crypto.subtle.importKey("pkcs8", await crypto.subtle.exportKey("pkcs8", key), alg, false, usages);
@@ -298,6 +309,11 @@ async function sealSeatKeys(prf: BufferSource | undefined) {
   const notKept = await keepSeat(pub.x25519, { x25519: await sealedAway(seat.x25519.privateKey, "X25519", ["deriveBits"]), ed25519: await sealedAway(seat.ed25519.privateKey, "Ed25519", ["sign"]) }, pub.ed25519, k.generation);
   if (notKept) seatNotKept(notKept);
   await openTripKey();
+  // The copy kept for reading offline names the pair before this one, which this browser no longer holds: it goes, and the trip is
+  // read and kept again (the passkey's memo key, wrapped anew, comes with it).
+  await dropTrip(id);
+  await api("", "GET", undefined, undefined, false, false).then(keepTrip, () => undefined);
+  showKept();
 }
 // The seat's private keys opened from what the passkey's PRF wrapped, when this browser holds none.
 async function restoreSeat(prf: BufferSource) {
@@ -701,24 +717,63 @@ async function forgetTrip(trip: string) {
   if (passkey && droppable(saved(), trip, passkey, memberPasskey.get()?.id)) await forgetPasskeyInOs(passkey);
   await keyStore("readwrite", s => s.delete(trip)).catch(() => undefined);
   await keyStore("readwrite", s => s.delete(`seat:${trip}`)).catch(() => undefined);
+  await dropTrip(trip);
   try { localStorage.removeItem(`seat-kept:${trip}`); localStorage.removeItem(`auto-footprint:${trip}`); } catch { /* private browsing: nothing was kept */ }
   remember(list => list.filter(t => t.id !== trip));
   if (held?.trip === trip) held = undefined;
   if (heldSeat?.trip === trip) heldSeat = undefined;
   if (trip === id) { tripKey = undefined; tripKeyFrom = ""; }
 }
+// The trip kept for reading out of reach of the host (src/offline.ts): the answer as it came, before openSealed() writes the
+// opened words over it, and only of a trip that opened here. A copy that cannot be written is not told: the page then does
+// not say the trip can be read offline.
+async function keepTrip(raw: View) {
+  keptAt = undefined;
+  if (locked || !keepable(raw)) return;
+  // The page may hold the seat's keys in memory alone (keepSeat could not write them): the copy would not open without it.
+  if ((await keptSeat())?.x25519 !== raw.seatKey?.x25519) return dropTrip(id!);
+  const savedAt = Date.now();
+  await keyStore("readwrite", s => s.put({ savedAt, view: trimmed(raw) } satisfies Kept, `trip:${id}`)).then(() => { keptAt = savedAt; }, () => undefined);
+}
+function dropTrip(trip: string) {
+  if (trip === id) keptAt = undefined;
+  return keyStore("readwrite", s => s.delete(`trip:${trip}`)).catch(() => undefined);
+}
+// A trip's kept copy still within its time; one past it is let go here.
+async function keptTrip(trip: string): Promise<Kept | undefined> {
+  const kept = await keyStore<Kept | undefined>("readonly", s => s.get(`trip:${trip}`)).catch(() => undefined);
+  if (kept && usable(kept, Date.now())) return kept;
+  if (kept) await dropTrip(trip);
+}
+// Every kept copy past its time, of trips the top page no longer lists too.
+async function dropOldTrips() {
+  for (const key of await keyStore("readonly", s => s.getAllKeys()).catch(() => [])) if (String(key).startsWith("trip:")) await keptTrip(String(key).slice(5));
+}
+// The foot of a trip's page says it can be read offline once its copy is written and the page's files are kept (src/sw.ts).
+// Either may come after the page is drawn.
+let shellReady = false;
+function showKept() {
+  const footer = app.querySelector("footer");
+  footer?.querySelector("[data-offline-kept]")?.remove();
+  if (!footer || !shellReady || !keptAt) return;
+  const line = document.createElement("span");
+  line.dataset.offlineKept = ""; line.textContent = `圏外でも読めます（${readAt(keptAt)} の旅程を残しました）`;
+  footer.firstChild?.after(line);
+}
+const readAt = (at: number) => new Date(at).toLocaleString("ja-JP", { month: "long", day: "numeric", hour: "2-digit", minute: "2-digit" });
 // The title opened is kept as plain text in this browser's storage only, never sent to the host (docs/ephemeral-trip-capsule.md §1.4): this browser
 // already holds the keys that open the trip. A sealed trip not opened here keeps the title last opened, else 「暗号化した旅行」 (listedRow).
-async function reload() { stopPassive(); await load(); await takeLink(); if (id) remember(list => [...list.filter(t => t.id !== id), listedRow(list.find(t => t.id === id), { id, title: view.spec.title, startsOn: isTrip() ? trip().spec.trip.startsOn : "", endsOn: isTrip() ? trip().spec.trip.endsOn : "", purgeAt: view.spec.lifecycle.purgeAt }, !view.sealed || !locked)]); }
+async function reload(read?: View) { stopPassive(); await load(read); await takeLink(); if (id) remember(list => [...list.filter(t => t.id !== id), listedRow(list.find(t => t.id === id), { id, title: view.spec.title, startsOn: isTrip() ? trip().spec.trip.startsOn : "", endsOn: isTrip() ? trip().spec.trip.endsOn : "", purgeAt: view.spec.lifecycle.purgeAt }, !view.sealed || !locked)]); }
 // The page a trip opens on is chosen once, on the first load: a press of a tab, a reload or the 20-second refresh keeps the one shown.
-async function load() {
+async function load(read?: View) {
   loads++;
-  view = id ? await api() : { ...await api("/v1/preview"), role: "owner", state: "draft" }; stale = false;
-  await drawView();
+  view = id ? read ?? await api() : { ...await api("/v1/preview"), role: "owner", state: "draft" }; stale = false; offline = undefined;
+  await drawView(true, id ? structuredClone(view) : undefined);
 }
 // The trip as read, opened and drawn: after a read, and again when 「パスキーで戻る」 opens the memo key, or the seat's key this browser still held, for the trip just read.
-async function drawView(open = true) {
+async function drawView(open = true, raw?: View) {
   await openAll(); if (open) await openSealed();
+  if (raw) await keepTrip(raw);
   if (!opened && !locked) { opened = true; tab = firstPage(pageModules(), view.state); }
   render();
   await rekeyIfDue();
@@ -727,6 +782,7 @@ async function drawView(open = true) {
 // replaces the key at once (spec「5.5 旅行の鍵を替える」), on reading the trip and on taking the key back with the passkey. Once a page: a failure is told
 // and tried again on the next opening.
 async function rekeyIfDue() {
+  if (offline) return;
   if (view.rekey === "auto" && view.role === "owner" && tripKey && !rekeying && !rekeyFailed) {
     rekeying = true;
     try { await rekeyTrip(); } catch (err) { rekeyFailed = true; noteFailed("rekey-failed", err); notice((err as Error).message, true); } finally { rekeying = false; }
@@ -773,7 +829,8 @@ async function rekeyTrip() {
 }
 // A sealed trip (docs/ephemeral-trip-capsule.md「5.2 暗号化するもの・平文に残すもの」, docs/ephemeral-trip-capsule.md「5.3 暗号化した旅行で Host にできないこと」) is opened here, once, right after it is read: the rest of the screen draws the
 // plain trip as before. What did not open or did not pass the plain shape is left out and counted (`unreadable`). The opened words
-// live in `view` only, never in IndexedDB, and in localStorage only the title the top page lists (reload). `locked`: why the plan cannot be shown on this browser.
+// live in `view` only, never in IndexedDB (what is kept there for reading offline is the ciphertext, keepTrip), and in
+// localStorage only the title the top page lists (reload). `locked`: why the plan cannot be shown on this browser.
 let locked = "", sealedNow: { spec: SealedSpec; document: SealedDocument } | undefined;
 async function openSealed() {
   locked = ""; view.unreadable = []; sealedNow = undefined;
@@ -787,7 +844,7 @@ async function openSealed() {
   view.footprints = await openFootprints(view.footprints ?? []);
   if (view.label !== undefined && view.self) view.label = await nameOf("member", view.self.id, view.label);
   for (const w of view.waiting ?? []) w.label = await nameOf("member", w.id, w.label);
-  if (view.role === "owner" && !namesSealed) { namesSealed = true; void sealNames(); }
+  if (view.role === "owner" && !namesSealed && !offline) { namesSealed = true; void sealNames(); }
 }
 // A name in a sealed trip (docs/ephemeral-trip-capsule.md「5.2 暗号化するもの・平文に残すもの」, the `Session`, `Grant` and `Audit` rows): a seat's or an invite's,
 // opened with the trip's key. One that is not ciphertext is the host's own (「自分用」「招待リンク」「オーナー」「メンバー3」) and
@@ -863,12 +920,24 @@ let assistKey = false;
 const assistCard = () => assistKey
   ? `<div class="card" data-assist-card><h2>ここで作る</h2><p>行き先・日程・人数・やりたいことを書くと、あなたの Anthropic API キーで旅程を作ります。できた旅程は、貼り付けたときと同じ画面で確認できます。確認して保存するまでは、旅行として残りません。</p><label>希望<textarea data-assist rows="5" placeholder="行き先・日程・人数・やりたいことを書いてください"></textarea></label><div class="admin-actions">${button("旅程を作る", "assist-run", "primary")}${button("API キーを削除", "assist-key-delete", "quiet danger-text")}</div><ul class="paste-problems assist-problems" hidden></ul><p class="muted">書いた希望は Anthropic に送られます。本名・予約番号は書かないでください。費用はあなたの Anthropic アカウントに請求されます。30 日使わないと、鍵はこのホストから自動で削除します。</p></div>`
   : `<div class="card" data-assist-card><h2>ここで作る</h2><p>あなたの Anthropic API キーで、この画面から旅程を作れます。費用はあなたの Anthropic アカウントに請求されます。鍵はこのホストに暗号化して保存し、画面には二度と表示しません。30 日使わないと、鍵はこのホストから自動で削除します。</p><form data-form="assist-key"><label>Anthropic API キー<input name="key" type="password" autocomplete="off" required placeholder="sk-ant-…"></label><button class="primary">鍵を登録</button></form></div>`;
+const joinedCard = () => joined().length ? `<div class="card"><h2>この端末で参加中の旅行</h2><div class="grant-list">${joined().reverse().map(t => `<div class="grant"><div><strong>${e(t.title)}</strong><small>${period(t)}</small></div><a class="button secondary" href="/c/${t.id}">開く</a></div>`).join("")}</div></div>` : "";
+const homeTop = '<header class="topbar"><a class="brand" href="/">旅のカプセル</a></header>';
+const homeFoot = () => `<footer>${button("診断をコピー", "diagnostics", "quiet")}</footer>`;
 async function creationHome() {
   for (const trip of expiredIn(saved(), Date.now())) await forgetTrip(trip);
-  const account = await api("/v1/account"); canCreate = account.canCreate ?? account.signedIn; localOnly = account.localOnly; creatorLabel = account.creator?.label ?? ""; const creator = account.creator as { delegated?: boolean; delegates?: Array<{ id: string; label: string; device: string; created: number }> } | null; assistKey = Boolean(account.assistKey);
+  await dropOldTrips();
+  let account;
+  try { account = await api("/v1/account"); }
+  catch (err) {
+    if (afterRead((err as { status?: number }).status ?? "network") !== "kept") throw err;
+    // Out of reach of the host: the trips this browser lists, and nothing that needs the host.
+    app.innerHTML = `${homeTop}<main><section class="content"><h1>旅ごとに、<br>小さなしおりを。</h1><p class="warning">圏外です。この端末に残した旅行は、下から開いて読めます。</p>${joinedCard()}</section>${homeFoot()}</main>`;
+    return;
+  }
+  canCreate = account.canCreate ?? account.signedIn; localOnly = account.localOnly; creatorLabel = account.creator?.label ?? ""; const creator = account.creator as { delegated?: boolean; delegates?: Array<{ id: string; label: string; device: string; created: number }> } | null; assistKey = Boolean(account.assistKey);
   const today = new Date().toISOString().slice(0, 10);
   const unowned: Array<{ id: string; title: string; startsOn?: string; endsOn?: string; purgeAt: string }> = creatorLabel ? await api("/v1/creators/trips", "POST", {}).catch(() => []) : [];
-  app.innerHTML = `<header class="topbar"><a class="brand" href="/">旅のカプセル</a></header><main><section class="content"><span class="eyebrow">YOUR PRIVATE TRIP</span><h1>旅ごとに、<br>小さなしおりを。</h1><p>公開ページには誰の旅行も載せません。作成した旅行は、招待した人とだけ共有できます。</p>${joined().length ? `<div class="card"><h2>この端末で参加中の旅行</h2><div class="grant-list">${joined().reverse().map(t => `<div class="grant"><div><strong>${e(t.title)}</strong><small>${period(t)}</small></div><a class="button secondary" href="/c/${t.id}">開く</a></div>`).join("")}</div></div>` : ""}${!canCreate ? `<div class="card"><p>旅行のしおりは、受け取った招待リンクから開いてください。アカウント登録は不要です。</p></div><div class="card"><h2>旅行を作る方へ</h2>${passkeys ? `<p>作成者として登録済みの方は、パスキーでサインインしてください。</p><div class="admin-actions">${button("作成者としてサインイン", "creator-login", "secondary")}</div>` : '<p class="muted">このブラウザではパスキーが使えないため、作成者としてサインインできません。</p>'}</div>` : `${creatorLabel ? `<div class="card"><p>作成者: <strong>${e(creatorLabel)}</strong></p><p class="muted">作った旅行は、保存したときに、この端末をオーナーにするか、オーナーのリンクを受け取って別の端末・別の人に渡すかを選びます。</p><div class="admin-actions">${button("別の端末を追加", "creator-add-device", "quiet")}${button("サインアウト", "creator-signout", "quiet")}</div>${creator?.delegated === false ? `<hr><h3>作成権限を分ける</h3><p class="muted">旅行のオーナーに、新しい旅行を作る権利を分けられます。分けた人はさらに分けられず、作成者の権利では誰の旅行の中身も読めません。委任リンクは画面に表示せず、コピーします。</p><label>作成権限を渡す旅行の URL<input data-delegate-trip inputmode="url" placeholder="その旅行のページの URL"></label><div class="admin-actions">${button("委任リンクをコピー", "creator-delegate", "quiet")}</div>` : ""}${creator?.delegates?.length ? `<h3>分けた作成者</h3><div class="grant-list">${creator.delegates.map(d => `<div class="grant"><div><strong>${e(d.label)}</strong><small>${e(d.device)} · ${e(new Date(d.created).toLocaleDateString("ja-JP"))}</small></div>${button("失効", "creator-revoke-delegate", "quiet danger-text", `data-id="${e(d.id)}" data-title="${e(d.label)}"`)}</div>`).join("")}</div>` : ""}</div>` : ""}${unowned.length ? `<div class="card"><h2>オーナーを決めていない旅行</h2><p class="muted">保存したあと、オーナーを選ばずに閉じた旅行です。オーナーを決めるまで誰も開けません。削除予定日を過ぎると自動で消えます。「オーナーを決める」を押すと、前に受け取ったオーナーリンクは使えなくなります。</p><div class="grant-list">${unowned.map(t => `<div class="grant"><div><strong>${e(t.title)}</strong><small>${period(t)} · 削除予定 ${e(t.purgeAt.slice(0, 10))}</small></div><div>${button("オーナーを決める", "unowned-owner", "secondary", `data-id="${t.id}"`)}${button("削除", "unowned-purge", "quiet danger-text", `data-id="${t.id}" data-title="${e(t.title)}"`)}</div></div>`).join("")}</div></div>` : ""}<form data-form="create" class="card"><h2>新しい旅行を作成</h2>${localOnly ? '<p class="warning">開発用のローカル環境です。外部公開はしていません。</p>' : ""}<label>旅行のタイトル<input name="title" required maxlength="160" placeholder="週末の旅行"></label><label>行き先<input name="destination" required maxlength="160" placeholder="行き先を入力"></label><div class="form-grid"><label>初日<input name="start" type="date" required value="${today}"></label><label>最終日<input name="end" type="date" required value="${today}"></label></div><button class="primary">空のしおりを確認</button></form>${assistCard()}<div class="card"><h2>チャットで作って、貼り付ける</h2><p>「作り方をコピー」を押して、ChatGPTなどの使い慣れたアプリに貼り、旅行の希望を伝えてください。返ってきた答えを、前後の文ごとそのまま下に貼れます。</p><label>作るもの<select data-recipe-kind><option value="trip">旅のしおり</option><option value="board">共有ボード（出欠・持ち物など、日付の無いもの）</option></select></label><div class="admin-actions">${button("作り方をコピー", "copy-recipe", "secondary")}</div><label>チャットの返事<textarea data-paste rows="5" placeholder="返事をそのまま貼ってください（前後の文が混ざっていても大丈夫です）"></textarea></label><div class="admin-actions">${button("内容を確認する", "check-paste", "primary")}</div><ul class="paste-problems" hidden></ul><p class="muted">貼った内容は、確かめるためにこのサーバーへ送りますが、確認して保存するまでは残しません。本名・予約番号が混ざっていないか、取り込み前に確かめてください。</p><hr><h3>ファイルから取り込む</h3><label>旅程ファイル<input type="file" accept="application/json,.json" data-import="trip"></label></div>`}</section><footer>${button("診断をコピー", "diagnostics", "quiet")}</footer></main>`;
+  app.innerHTML = `${homeTop}<main><section class="content"><span class="eyebrow">YOUR PRIVATE TRIP</span><h1>旅ごとに、<br>小さなしおりを。</h1><p>公開ページには誰の旅行も載せません。作成した旅行は、招待した人とだけ共有できます。</p>${joinedCard()}${!canCreate ? `<div class="card"><p>旅行のしおりは、受け取った招待リンクから開いてください。アカウント登録は不要です。</p></div><div class="card"><h2>旅行を作る方へ</h2>${passkeys ? `<p>作成者として登録済みの方は、パスキーでサインインしてください。</p><div class="admin-actions">${button("作成者としてサインイン", "creator-login", "secondary")}</div>` : '<p class="muted">このブラウザではパスキーが使えないため、作成者としてサインインできません。</p>'}</div>` : `${creatorLabel ? `<div class="card"><p>作成者: <strong>${e(creatorLabel)}</strong></p><p class="muted">作った旅行は、保存したときに、この端末をオーナーにするか、オーナーのリンクを受け取って別の端末・別の人に渡すかを選びます。</p><div class="admin-actions">${button("別の端末を追加", "creator-add-device", "quiet")}${button("サインアウト", "creator-signout", "quiet")}</div>${creator?.delegated === false ? `<hr><h3>作成権限を分ける</h3><p class="muted">旅行のオーナーに、新しい旅行を作る権利を分けられます。分けた人はさらに分けられず、作成者の権利では誰の旅行の中身も読めません。委任リンクは画面に表示せず、コピーします。</p><label>作成権限を渡す旅行の URL<input data-delegate-trip inputmode="url" placeholder="その旅行のページの URL"></label><div class="admin-actions">${button("委任リンクをコピー", "creator-delegate", "quiet")}</div>` : ""}${creator?.delegates?.length ? `<h3>分けた作成者</h3><div class="grant-list">${creator.delegates.map(d => `<div class="grant"><div><strong>${e(d.label)}</strong><small>${e(d.device)} · ${e(new Date(d.created).toLocaleDateString("ja-JP"))}</small></div>${button("失効", "creator-revoke-delegate", "quiet danger-text", `data-id="${e(d.id)}" data-title="${e(d.label)}"`)}</div>`).join("")}</div>` : ""}</div>` : ""}${unowned.length ? `<div class="card"><h2>オーナーを決めていない旅行</h2><p class="muted">保存したあと、オーナーを選ばずに閉じた旅行です。オーナーを決めるまで誰も開けません。削除予定日を過ぎると自動で消えます。「オーナーを決める」を押すと、前に受け取ったオーナーリンクは使えなくなります。</p><div class="grant-list">${unowned.map(t => `<div class="grant"><div><strong>${e(t.title)}</strong><small>${period(t)} · 削除予定 ${e(t.purgeAt.slice(0, 10))}</small></div><div>${button("オーナーを決める", "unowned-owner", "secondary", `data-id="${t.id}"`)}${button("削除", "unowned-purge", "quiet danger-text", `data-id="${t.id}" data-title="${e(t.title)}"`)}</div></div>`).join("")}</div></div>` : ""}<form data-form="create" class="card"><h2>新しい旅行を作成</h2>${localOnly ? '<p class="warning">開発用のローカル環境です。外部公開はしていません。</p>' : ""}<label>旅行のタイトル<input name="title" required maxlength="160" placeholder="週末の旅行"></label><label>行き先<input name="destination" required maxlength="160" placeholder="行き先を入力"></label><div class="form-grid"><label>初日<input name="start" type="date" required value="${today}"></label><label>最終日<input name="end" type="date" required value="${today}"></label></div><button class="primary">空のしおりを確認</button></form>${assistCard()}<div class="card"><h2>チャットで作って、貼り付ける</h2><p>「作り方をコピー」を押して、ChatGPTなどの使い慣れたアプリに貼り、旅行の希望を伝えてください。返ってきた答えを、前後の文ごとそのまま下に貼れます。</p><label>作るもの<select data-recipe-kind><option value="trip">旅のしおり</option><option value="board">共有ボード（出欠・持ち物など、日付の無いもの）</option></select></label><div class="admin-actions">${button("作り方をコピー", "copy-recipe", "secondary")}</div><label>チャットの返事<textarea data-paste rows="5" placeholder="返事をそのまま貼ってください（前後の文が混ざっていても大丈夫です）"></textarea></label><div class="admin-actions">${button("内容を確認する", "check-paste", "primary")}</div><ul class="paste-problems" hidden></ul><p class="muted">貼った内容は、確かめるためにこのサーバーへ送りますが、確認して保存するまでは残しません。本名・予約番号が混ざっていないか、取り込み前に確かめてください。</p><hr><h3>ファイルから取り込む</h3><label>旅程ファイル<input type="file" accept="application/json,.json" data-import="trip"></label></div>`}</section>${homeFoot()}</main>`;
 }
 const askLink = "この旅行を読むには鍵が要ります。オーナーから届くリンクを、このブラウザで開いてください";
 const unverifiedKey = "新しい鍵を確かめられません。オーナーが出すリンクを、このブラウザで開いてください";
@@ -892,9 +961,9 @@ const keyStatus = () => !id || view.state === "draft" ? ""
 const keyBanner = () => tripKey && view.waiting?.length && view.state !== "frozen" ? `<div class="preview-banner" data-key-banner="${view.waiting.length}"><div><strong>${view.waiting.length} 人がまだ旅程を読めません</strong><p>リンクを作ってグループに 1 回貼れば、開くだけで読めるようになります。</p></div>${button("読めるようにするリンクを作る", "key-link", "primary")}</div>` : "";
 const editor = () => view.role === "owner" || view.role === "editor";
 // Every role keeps entries of its own, a viewer too, until sharing ends (the role table does not apply to them).
-const mine = () => Boolean(id) && (view.state === "active" || view.state === "reflection");
+const mine = () => !offline && Boolean(id) && (view.state === "active" || view.state === "reflection");
 const own = () => view.private ?? [];
-const editable = () => view.state !== "draft" && view.state !== "frozen" && view.state !== "purged" && view.role !== "viewer";
+const editable = () => !offline && view.state !== "draft" && view.state !== "frozen" && view.state !== "purged" && view.role !== "viewer";
 function allowed(type: "suggest" | "comment" | "check" | "reflect") {
   if (!editable()) return false;
   if (view.state === "reflection" && !editor() && type !== "reflect") return false;
@@ -1044,7 +1113,7 @@ const onFootprints = () => tab === ":footprints" || ["trip-map", "story"].includ
 // A footprint is left during the trip by all but a viewer, as the host allows (src/cloud-host.ts).
 function canStep() {
   const today = localDay(Date.now(), view.spec.timezone);
-  return Boolean(id) && isTrip() && view.role !== "viewer" && view.state === "active" && today >= trip().spec.trip.startsOn && today <= trip().spec.trip.endsOn;
+  return !offline && Boolean(id) && isTrip() && view.role !== "viewer" && view.state === "active" && today >= trip().spec.trip.startsOn && today <= trip().spec.trip.endsOn;
 }
 // The trip's story (src/story.ts), each day's plans with the time a footprint first came in their time and the points no plan covers.
 // A line to look back on, not to edit: the shape of the day tab's list, without its buttons.
@@ -1136,7 +1205,7 @@ function tripMap(track: boolean) {
   mapData = { spots: spotsOf(shown), lines: track ? footprints(shown).lines : [], plans: shownPlans.map(i => ({ id: i.id, lat: i.place!.lat!, lng: i.place!.lng!, label: i.title })) };
   const note = track ? '<p class="muted">線は同じ人の足あとを時刻の順に結んだもので、実際に通った道ではありません。3 時間以上あいた区間と、飛行機・新幹線のような速い移動は線を切っています。</p>' : "";
   // Each footprint is a row of the kind the member list uses: who and when on the left, the map and 消す on the right.
-  const removable = (p: Footprint) => (p.mine || editor()) && Boolean(id) && view.state !== "frozen" && view.state !== "purged", byDay = new Map<string, Footprint[]>();
+  const removable = (p: Footprint) => !offline && (p.mine || editor()) && Boolean(id) && view.state !== "frozen" && view.state !== "purged", byDay = new Map<string, Footprint[]>();
   for (const p of view.footprints ?? []) if (shownIds.has(p.id)) { const day = dayOf(p); byDay.set(day, [...byDay.get(day) ?? [], p]); }
   const list = [...byDay].map(([day, ps]) => `<section class="card footprints"><h3>${dateLabel(day)}</h3><div class="grant-list">${ps.map(p => `<div class="grant" data-footprint="${e(p.id)}"><div><strong>${e(p.by)}</strong><small>${clock(p.at, zone)}${p.auto ? " · 自動" : ""}</small></div><div class="admin-actions"><a class="button quiet" href="${map(`${p.lat},${p.lng}`)}" target="_blank" rel="noopener noreferrer">地図 ↗</a>${removable(p) ? button("消す", "remove-footprint", "quiet danger-text", `data-id="${e(p.id)}"`) : ""}</div></div>`).join("")}</div></section>`).join("");
   return `${head}${filters}<div class="trip-map" data-map data-lines="${mapData.lines.map(l => l.length).join(" ")}" role="region" aria-label="足あとの地図"></div>${note}${list}`;
@@ -1200,7 +1269,7 @@ const captionOf = async (p: Shown) => {
   openedCaptions.set(p.caption, text); return text;
 };
 // Anyone but a viewer adds photos, until sharing ends, and only to a trip this browser holds the key of.
-const canUpload = () => photosUploadable(view, Boolean(tripKey));
+const canUpload = () => !offline && photosUploadable(view, Boolean(tripKey));
 function photosPage() {
   for (const key of [...shownPhotos.keys()]) if (!view.media?.some(p => key === `${p.id}/thumb`)) releasePhoto(key);
   // 「時刻の分からない写真」: those the day's tab has no place for (without a time, or taken outside the trip), and those without a
@@ -1234,7 +1303,7 @@ async function photoDialog(pid: string) {
   // The uploader, an owner or an editor chooses the item it goes under (or leaves it to its time) and writes its caption.
   const items = trip().document.items.map(i => `<option value="${e(i.id)}" ${i.id === p.itineraryItemId ? "selected" : ""}>${e(`${dateLabel(i.day)} ${i.startsAt ? `${clock(i.startsAt, zone)} ` : ""}${i.title}`)}</option>`).join("");
   const edit = mayEdit ? `<form data-form="photo" data-id="${e(p.id)}" class="entry-form"><label>載せる予定<select name="item"><option value="">撮影時刻で自動</option>${items}</select></label>${tripKey ? `<label>一言（160 字まで）<input name="caption" maxlength="160" value="${e(caption)}"></label>` : ""}<button class="primary">保存する</button></form>` : "";
-  modal("写真", `<div class="photo-view"><img data-display alt="" width="${p.width}" height="${p.height}"><small>${e(when)}</small>${place ? `<small><a href="${map(`${place.lat},${place.lng}`)}" target="_blank" rel="noopener noreferrer">撮影した場所を地図で見る${place.from === "footprint" ? "（近くの足あとから）" : ""}</a></small>` : ""}${caption ? `<p class="entry-body" data-photo-caption>${e(caption)}</p>` : ""}${edit}<div class="admin-actions">${p.mine || editor() ? button("消す", "photo-remove", "quiet danger-text", `data-id="${e(p.id)}"`) : ""}</div></div>`);
+  modal("写真", `<div class="photo-view"><img data-display alt="" width="${p.width}" height="${p.height}"><small>${e(when)}</small>${place ? `<small><a href="${map(`${place.lat},${place.lng}`)}" target="_blank" rel="noopener noreferrer">撮影した場所を地図で見る${place.from === "footprint" ? "（近くの足あとから）" : ""}</a></small>` : ""}${caption ? `<p class="entry-body" data-photo-caption>${e(caption)}</p>` : ""}${edit}<div class="admin-actions">${!offline && (p.mine || editor()) ? button("消す", "photo-remove", "quiet danger-text", `data-id="${e(p.id)}"`) : ""}</div></div>`);
   const img = dialog.querySelector<HTMLImageElement>("img[data-display]")!, run = ++displayRun;
   try {
     const url = await photoUrl(p, "display");
@@ -1380,21 +1449,25 @@ function render() {
   let accent = document.querySelector<HTMLLinkElement>("#accent");
   if (!accent) { accent = document.createElement("link"); accent.id = "accent"; accent.rel = "stylesheet"; document.head.append(accent); }
   const accentUrl = id ? `/v1/c/${id}/theme.css?v=${view.document.revision}` : "/v1/preview-theme.css";
-  if (accent.getAttribute("href") !== accentUrl) accent.setAttribute("href", accentUrl);
+  // Not asked for out of reach: a sheet that failed is not asked for again under the same address once the host is back.
+  if (!offline && accent.getAttribute("href") !== accentUrl) accent.setAttribute("href", accentUrl);
   document.body.dataset.theme = view.spec.theme.preset;
   const pages = pageModules();
   if (!pages.some(m => m.id === tab)) tab = pages[0]!.id;
   const s = view.spec, d = view.document;
   const remaining = Math.max(0, Math.ceil((+new Date(s.lifecycle.purgeAt) - Date.now()) / 86400000));
-  app.innerHTML = `<header class="topbar"><a class="brand" href="/" aria-label="ホーム（旅のカプセル）"><span class="brand-icon">旅</span> <span class="brand-name">旅のカプセル</span> <span class="brand-en">TRIP CAPSULE</span></a><div class="top-actions">${id ? '<a class="button quiet" href="/">ホーム</a>' : ""}<span class="role">${roleNames[view.role]}</span>${id ? button("再読込", "reload", "quiet") : ""}${id ? button(saveLabel(), "save", "secondary") : ""}${id && isTrip() && revisable() && view.role === "editor" && editable() ? button("チャットで直す", "revise", "secondary") : ""}${id && (view.role === "owner" || view.role === "editor") ? button("共有・管理", "manage", "primary") : ""}</div></header>
+  // What changes the trip, or this browser's seat, is offered only while the host is in reach.
+  const live = Boolean(id) && !offline;
+  app.innerHTML = `<header class="topbar"><a class="brand" href="/" aria-label="ホーム（旅のカプセル）"><span class="brand-icon">旅</span> <span class="brand-name">旅のカプセル</span> <span class="brand-en">TRIP CAPSULE</span></a><div class="top-actions">${id ? '<a class="button quiet" href="/">ホーム</a>' : ""}<span class="role">${roleNames[view.role]}</span>${id ? button("再読込", "reload", "quiet") : ""}${id ? button(saveLabel(), "save", "secondary") : ""}${id && isTrip() && revisable() && view.role === "editor" && editable() ? button("チャットで直す", "revise", "secondary") : ""}${live && (view.role === "owner" || view.role === "editor") ? button("共有・管理", "manage", "primary") : ""}</div></header>
     <div class="lifecycle ${remaining <= 7 ? "urgent" : ""}"><span>● ${stateNames[view.state]}</span><span>${dateLabel(s.lifecycle.purgeAt.slice(0, 10))} に自動削除 · あと${remaining}日${remaining <= 7 && editor() ? ` — 削除前に「旅を保存」で書き出してください${view.media?.length ? `。${photoPrompt}` : ""}` : ""}</span></div>
-    ${keyBanner()}
+    ${offline ? `<div class="preview-banner" data-offline><div><strong>圏外です。${readAt(offline)} に読んだ旅程を表示しています</strong><p>読むことだけできます。つながると、自動で今の旅程に戻ります。</p></div></div>` : keyBanner()}
     ${view.unreadable?.length ? `<p class="warning" data-unreadable="${view.unreadable.length}">この端末で開けない記録が ${view.unreadable.length} 件あります</p>` : ""}
     ${view.state === "draft" ? `<div class="preview-banner"><div><strong>このしおりは公開前のプレビューです。</strong><p>内容・表示名・削除期限を確認して保存します。保存しただけでは招待リンクは配られません。</p></div>${button("内容を確認して作成", "publish", "primary")}</div>` : ""}
     <main>${isTrip() ? `<section class="hero"><div class="hero-copy"><span class="eyebrow">${e(trip().spec.presentation?.kicker ?? "A LITTLE GETAWAY")}</span><h1>${e(s.title)}</h1><p>${e(s.summary ?? "")}</p><div class="trip-meta"><span>${dateLabel(trip().spec.trip.startsOn)} — ${dateLabel(trip().spec.trip.endsOn)}</span><span>${e(s.timezone)}</span></div><div class="people">${(trip().spec.presentation?.travelers ?? []).map(t => `<span>${e(t.name.slice(0, 1))}</span>`).join("")}<small>${(trip().spec.presentation?.travelers ?? []).map(t => e(t.name) + (t.note ? `（${e(t.note)}）` : "")).join("・")}</small></div></div><div class="postcard" aria-hidden="true"><div class="postcard-top">POSTCARD <span>${e(trip().spec.presentation?.postcardLabel ?? trip().spec.trip.destinations[0]!)}</span></div><div class="landscape"><div class="sun"></div><div class="island one"></div><div class="island two"></div><div class="sea"></div><div class="boat">⛵</div></div><div class="postcard-bottom">${e(trip().spec.presentation?.postcardCaption ?? "旅に、出かけよう。").replace(/\n/g, "<br>")}<span>TRIP<br>CAPSULE</span></div></div></section>` : `<section class="hero board"><div class="hero-copy"><span class="eyebrow">SHARED BOARD</span><h1>${e(s.title)}</h1><p>${e(s.summary ?? "")}</p></div></section>`}
     <section class="overview">${isTrip() ? `<div><small>旅のルート</small><strong>${trip().spec.trip.destinations.map(e).join(" → ")}</strong></div>` : ""}<div><small>準備チェック</small><strong>${d.checklist.filter(c => c.done).length} / ${d.checklist.length} 完了</strong></div><div><small>まず決めたいこと</small><strong>${e(d.checklist.find(c => !c.done)?.title ?? "準備が整いました")}</strong></div></section>
     <nav class="navigation" aria-label="しおりのページ">${pages.map(m => button(m.label, "tab", m.id === tab ? "active" : "", `data-tab="${e(m.id)}" aria-current="${m.id === tab ? "page" : "false"}"`)).join("")}</nav><section class="content">${content()}</section>
-    <footer>${isTrip() ? "この旅のための、小さなしおり。" : "みんなで使う、小さなボード。"}${id ? installButton() : ""}${id && passkeys ? button(view.passkey ? "パスキーを登録し直す" : "パスキーで戻れるようにする", "passkey-register", "quiet") : ""}${id ? button("この端末からログアウト", "signout", "quiet") : ""}${keyStatus()}<span>招待された人との共有 · revision ${d.revision}</span>${button("診断をコピー", "diagnostics", "quiet")}</footer></main>`;
+    <footer>${isTrip() ? "この旅のための、小さなしおり。" : "みんなで使う、小さなボード。"}${live ? installButton() : ""}${live && passkeys ? button(view.passkey ? "パスキーを登録し直す" : "パスキーで戻れるようにする", "passkey-register", "quiet") : ""}${live ? button("この端末からログアウト", "signout", "quiet") : ""}${keyStatus()}<span>招待された人との共有 · revision ${d.revision}</span>${button("診断をコピー", "diagnostics", "quiet")}</footer></main>`;
+  showKept();
   boundaryRows();
   void mountMap();
   void mountPlaceElement();
@@ -1834,7 +1907,7 @@ document.addEventListener("click", async event => {
     if (action === "creator-signout") { await api("/v1/creators/signout", "POST", {}); await creationHome(); notice("サインアウトしました。"); }
     // Signing out replaces this browser's cookie on the host. The seat stays: its passkey brings it back, without one the owner invites again.
     if (action === "signout" && confirm(`この端末からログアウトしますか？${view.passkey ? "登録したパスキーで、この旅行の「パスキーで戻る」から戻れます。" : `パスキーを登録していないため、ログアウトすると、${view.role === "owner" ? "運用者によるオーナーリンクの出し直し（aws/recover.ts）" : "オーナーの再招待"}が要ります。`}`)) {
-      await api("signout", "POST", { confirm: true }); remember(list => list.filter(t => t.id !== id)); location.href = "/";
+      await api("signout", "POST", { confirm: true }); await dropTrip(id!); remember(list => list.filter(t => t.id !== id)); location.href = "/";
     }
     if (action === "rekey") { await stepUp(); const prf = checkedPrf; checkedPrf = undefined; dialog.close(); try { await rekeyTrip(); } catch (err) { noteFailed("rekey-failed", err); throw err; } if (prf) await sealSeatKeys(prf).catch(() => undefined); }
     if (action === "rekey-keep") { await stepUp(); const prf = checkedPrf; checkedPrf = undefined; await api("keys", "PATCH", { type: "keep" }); dialog.close(); await reload(); if (prf) await sealSeatKeys(prf).catch(() => undefined); notice("鍵はそのままです"); }
@@ -2208,6 +2281,32 @@ function joinScreen() {
   const inApp = /Line\/|FBAN|FBAV|Instagram|MicroMessenger|Twitter/i.test(navigator.userAgent);
   app.innerHTML = `<main class="empty"><h1>旅のしおりに参加する</h1><p>このブラウザをメンバーとして登録します。登録すると、このブラウザに鍵（Cookie）が保存され、次からはこのブラウザで開けます。鍵が他人に渡るとその人も開けるので、共用の端末では登録しないでください。名前やパスワードの入力はありません。</p>${inApp ? '<p class="warning">アプリ内ブラウザで開いています。ここで登録すると、SafariやChromeからは開けません。メニューの「ブラウザで開く」から開き直すことをおすすめします。</p>' : ""}${button(inApp ? "このまま登録する" : "この端末で参加する", "join", "primary")}<p class="muted">リンクは定員に達すると使えなくなります。他の人へ転送しないでください。</p>${returnByPasskey}</main>`;
 }
+// The kept copy, opened and drawn in place of the host's answer. One that does not open is the same as none.
+async function openKept(kept: Kept): Promise<boolean> {
+  offline = kept.savedAt; view = kept.view as View;
+  if (await drawView().then(() => !locked, () => false)) return true;
+  offline = undefined; view = undefined!;
+  return false;
+}
+// boot()'s first read of the trip. The kept copy stands in, and nothing is returned, when the host cannot be reached, or has
+// not answered within 10 seconds while there is a copy to read. Not for a link that carries an invite's key, which is for the host.
+const OFFLINE_WAIT = 10000;
+const notKept = "圏外です。この旅行は、まだこの端末に残っていません。つながる場所で一度開くと、次からは圏外でも読めます。";
+async function firstRead(invite: boolean): Promise<View | undefined> {
+  const read = api() as Promise<View>;
+  if (invite) return read;
+  read.catch(() => undefined); // It may fail before it is awaited below, or once the copy stands in for it.
+  const kept = await keptTrip(id!);
+  try {
+    const answered = await (kept ? Promise.race([read, sleep(OFFLINE_WAIT).then(() => undefined)]) : read);
+    if (answered) return answered;
+    return await openKept(kept!) ? undefined : await read;
+  } catch (err) {
+    if (afterRead((err as { status?: number }).status ?? "network") !== "kept") throw err;
+    if (kept && await openKept(kept)) return;
+    throw sameFailure(err, Object.assign(new Error(notKept), { unkept: true }));
+  }
+}
 async function boot() {
   // The page a phone without this trip's passkey is sent to (passkey-fallback.ts): fixed words, and no call to the host.
   if (!id && isFallbackPage(location)) { app.innerHTML = fallbackScreen(); return; }
@@ -2218,7 +2317,11 @@ async function boot() {
     if (enrollment) return await creatorEnrollScreen(enrollment);
     const delegation = id ? new URLSearchParams(location.hash.slice(1)).get("delegate") ?? "" : "";
     if (delegation) return await creatorEnrollScreen(delegation, id);
-    if (id) { joinRead = Boolean(secret); try { await reload(); } finally { joinRead = false; } void autoFootprint(); } else await creationHome();
+    if (id) {
+      joinRead = Boolean(secret);
+      try { const read = await firstRead(Boolean(secret)); if (read) await reload(read); } finally { joinRead = false; }
+      void autoFootprint();
+    } else await creationHome();
     if (secret) history.replaceState(null, "", location.pathname);
   } catch (err) {
     // The link stays in the address bar until it is redeemed, so it can still be handed to the real browser.
@@ -2230,11 +2333,14 @@ async function boot() {
     if (secret && status === 401) { joinSecret = secret; joinScreen(); return void offerPassive(); }
     // Not before this: an invite opened on a browser with no seat yet answers 401 and joins, which is no failure.
     noteFailed("load-failed", err);
-    if (id && status === 401) remember(list => list.filter(t => t.id !== id));
-    app.innerHTML = `<main class="empty"><h1>しおりを開けませんでした。</h1><p>${e((err as Error).message)}</p>${id && (err as { status?: number }).status === 401 ? `<p>30 日使わなかったか、ログアウトしたか、失効しました。${passkeys ? "パスキーを登録していれば「パスキーで戻る」、なければ" : ""}オーナーに新しい招待を頼んでください。</p>${returnByPasskey}` : "<p>共有されたリンクから開き直してください。</p>"}${button("診断をコピー", "diagnostics", "quiet")}</main>`;
+    if (id && status === 401) { await dropTrip(id); remember(list => list.filter(t => t.id !== id)); }
+    app.innerHTML = `<main class="empty"><h1>しおりを開けませんでした。</h1><p>${e((err as Error).message)}</p>${id && (err as { status?: number }).status === 401 ? `<p>30 日使わなかったか、ログアウトしたか、失効しました。${passkeys ? "パスキーを登録していれば「パスキーで戻る」、なければ" : ""}オーナーに新しい招待を頼んでください。</p>${returnByPasskey}` : (err as { unkept?: boolean }).unkept ? "" : "<p>共有されたリンクから開き直してください。</p>"}${button("診断をコピー", "diagnostics", "quiet")}</main>`;
     if (id && status === 401) void offerPassive();
   }
 }
+// Keeps the page's files for when the host is out of reach (src/sw.ts). A browser that cannot is left as it was, with no word.
+void navigator.serviceWorker?.register("/sw.js").catch(() => undefined);
+void navigator.serviceWorker?.ready.then(() => { shellReady = true; showKept(); });
 void boot();
 addEventListener("error", () => noteFailed("uncaught-error"));
 addEventListener("unhandledrejection", () => noteFailed("uncaught-rejection"));
@@ -2245,6 +2351,13 @@ document.addEventListener("visibilitychange", () => void autoFootprint());
 addEventListener("hashchange", () => { const link = new URLSearchParams(location.hash.slice(1)); if (id && (link.get("delegate") || link.get("t"))) location.reload(); else if (!id && link.get("creator")) void boot(); });
 setInterval(async () => {
   if (!id || !view || document.hidden || dialog.open || dragging) return;
+  // While the kept copy is shown: nothing is said of a host still out of reach. Its answer brings the trip as it is now back;
+  // its word that the seat or the trip is gone (the copy has gone with it, api()) reads the page afresh.
+  if (offline) {
+    try { await reload(await api("", "GET", undefined, undefined, false, false)); }
+    catch (err) { if (afterRead((err as { status?: number }).status ?? "network") === "drop") location.reload(); }
+    return;
+  }
   // Asked again after the request: a grip pressed while it was in flight must not have its day redrawn under the finger.
   // An answer asked for before this page read the trip again (a save, ここにいる, 再読込) can arrive after it: older than what is
   // shown, it shows nothing, whatever its revision (footprints move no revision).
@@ -2256,6 +2369,6 @@ setInterval(async () => {
     const photos = pageModules().find(m => m.id === tab)?.kind === "moments" && photoKey(latest) !== photoKey(view);
     const waitingKey = (v: View) => JSON.stringify([(v.waiting ?? []).map(w => w.id), Boolean(v.seatKey)]);
     const waits = waitingKey(latest) !== waitingKey(view);
-    if (latest.document.revision !== view.document.revision || latest.state !== view.state || stepped || photos || waits) { if (app.querySelector("form") || stale) { notice("新しい更新があります。「再読込」で確認してください。入力中の内容はコピーしてから再読込してください。"); } else { view = latest; await openAll(); await openSealed(); render(); } } }
+    if (latest.document.revision !== view.document.revision || latest.state !== view.state || stepped || photos || waits) { if (app.querySelector("form") || stale) { notice("新しい更新があります。「再読込」で確認してください。入力中の内容はコピーしてから再読込してください。"); } else { const raw = structuredClone(latest); view = latest; await openAll(); await openSealed(); await keepTrip(raw); render(); } } }
   catch (err) { notice((err as Error).message, true); }
 }, 20000);

@@ -11,7 +11,7 @@ await mkdir(root + "dist/aws", { recursive: true });
 await mkdir(root + "dist/public", { recursive: true });
 // The minifier drops the libraries' license comments, so every file shipped starts with every package it bundles (Bun's metafile),
 // its version and licence, and the licence text the package ships (src/notices.ts; a package that ships none names its repository).
-for (const [entry, target, outdir, naming] of [["aws-handler.ts", "node", "aws", "index.mjs"], ["aws-web.ts", "node", "aws-web", "index.mjs"], ["aws-stats.ts", "node", "aws-stats", "index.mjs"], ["client.ts", "browser", "public", "app.js"], ["map.ts", "browser", "public", "map.js"]] as const) {
+for (const [entry, target, outdir, naming] of [["aws-handler.ts", "node", "aws", "index.mjs"], ["aws-web.ts", "node", "aws-web", "index.mjs"], ["aws-stats.ts", "node", "aws-stats", "index.mjs"], ["client.ts", "browser", "public", "app.js"], ["sw.ts", "browser", "public", "sw.js"], ["map.ts", "browser", "public", "map.js"]] as const) {
   const inputs = Object.keys((await Bun.build({ entrypoints: [root + "src/" + entry], target, metafile: true })).metafile!.inputs);
   if (entry === "map.ts") {
     const bundled = inputs.filter(i => i.includes("node_modules/")).map(packageOf);

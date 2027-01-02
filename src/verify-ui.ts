@@ -36,7 +36,7 @@ import { PASSIVE_REFUSED_NOTICE } from "./passive-return";
 // The scenes come in groups, each on a disposable trip of its own that it opens with what it needs (`openTrip()` and, in the
 // group, the invites, passkeys, key links and the seal) and removes when it ends or fails (`closeTrip()`): `bun run verify:ui
 // <group>` runs one, and with no name every group runs in this order. A group prints its seconds when it passes.
-const groups: Record<string, () => Promise<void>> = { plan, members, seat, linked, passkey, sealed, creator, board };
+const groups: Record<string, () => Promise<void>> = { plan, members, seat, linked, passkey, sealed, creator, board, offline };
 const chosen = process.argv.slice(2);
 if (chosen.some(name => !Object.hasOwn(groups, name))) { console.error(`知らない群です: ${chosen.filter(name => !Object.hasOwn(groups, name)).join(", ")}。使える群: ${Object.keys(groups).join(", ")}`); process.exit(1); }
 const origin = process.env.CAPSULE_ORIGIN ?? "http://localhost:47840";
@@ -73,10 +73,12 @@ const ws = new WebSocket(endpoint); await new Promise((resolve, reject) => { ws.
 let seq = 0; const waiting = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
 // Every URL each page asked for, by the page's session (Network.requestWillBeSent), for the checks that no other origin is asked.
 const asked = new Map<string, string[]>(), sent = new Map<string, string[]>();
+// What each page asked for other than by GET, as "METHOD url": a page reading the kept copy asks for none (the offline group).
+const changes = new Map<string, string[]>();
 // A request a page's Fetch domain stopped, handed to that page's handler (the sealed trip's 「ここで直す」 answers Anthropic's part, #787).
 const paused = new Map<string, (params: { requestId: string; request: { url: string; method: string; headers: Record<string, string>; postData?: string } }) => void>();
 ws.addEventListener("message", m => { const d = JSON.parse(String(m.data)), w = waiting.get(d.id); if (w) { waiting.delete(d.id); d.error ? w.reject(new Error(d.error.message)) : w.resolve(d.result); }
-  if (d.method === "Network.requestWillBeSent" && d.sessionId) { asked.set(d.sessionId, [...asked.get(d.sessionId) ?? [], d.params.request.url]); if (d.params.request.postData) sent.set(d.sessionId, [...sent.get(d.sessionId) ?? [], d.params.request.postData]); }
+  if (d.method === "Network.requestWillBeSent" && d.sessionId) { asked.set(d.sessionId, [...asked.get(d.sessionId) ?? [], d.params.request.url]); if (d.params.request.method !== "GET") changes.set(d.sessionId, [...changes.get(d.sessionId) ?? [], `${d.params.request.method} ${d.params.request.url}`]); if (d.params.request.postData) sent.set(d.sessionId, [...sent.get(d.sessionId) ?? [], d.params.request.postData]); }
   if (d.method === "Fetch.requestPaused" && d.sessionId) paused.get(d.sessionId)?.(d.params); });
 // A browser that went away must not leave a call waiting for ever: the cleanup below still has to run and name the capsule.
 const dropAll = (why: string) => { for (const [id, w] of waiting) { waiting.delete(id); w.reject(new Error(why)); } };
@@ -135,7 +137,7 @@ async function page(width: number, height: number, mobile: boolean, context?: st
     await until(`document.querySelector(${JSON.stringify(selector)}).isValid !== false`); for (let i = 0; i < 50; i++) { await sleep(200); const now = await where(); if (now[0] === at[0] && now[1] === at[1]) break; at = now; }
     for (const type of ["mousePressed", "mouseReleased"]) await s("Input.dispatchMouseEvent", { type, x: at[0], y: at[1], button: "left", clickCount: 1 });
   };
-  return { evaluate, until, key, box, drag, join, reload, size, requests, press, close, cdp: s, session: sessionId as string };
+  return { evaluate, until, key, box, drag, join, reload, size, requests, press, close, cdp: s, session: sessionId as string, target: targetId as string };
 }
 // What the day's rows say, whichever way they are shown.
 const order = `[...document.querySelectorAll("[data-order-day] [data-item]")].map(r => r.dataset.item).join()`;
@@ -171,7 +173,7 @@ const checkFromPage = () => owner!.evaluate(`(async () => {
 })()`) as Promise<number>;
 // What a page's browser keeps for a trip (#842): the names of its keys in IndexedDB (never the keys), whether the top page lists
 // it, and its 開いたときに足あとを残す setting. `nothing` is a browser that kept nothing.
-const storedFor = (trip: string) => `(async () => ({ keys: await new Promise(ok => { const q = indexedDB.open("capsule", 1); q.onupgradeneeded = () => q.result.createObjectStore("private-keys"); q.onerror = () => ok(["?"]); q.onsuccess = () => { const r = q.result.transaction("private-keys").objectStore("private-keys").getAllKeys(); r.onsuccess = () => { q.result.close(); ok(r.result.filter(k => k === "${trip}" || k === "seat:${trip}")); }; r.onerror = () => { q.result.close(); ok(["?"]); }; }; }), listed: JSON.parse(localStorage.getItem("capsules") ?? "[]").some(t => t.id === "${trip}"), footprint: localStorage.getItem("auto-footprint:${trip}") }))()`;
+const storedFor = (trip: string) => `(async () => ({ keys: await new Promise(ok => { const q = indexedDB.open("capsule", 1); q.onupgradeneeded = () => q.result.createObjectStore("private-keys"); q.onerror = () => ok(["?"]); q.onsuccess = () => { const r = q.result.transaction("private-keys").objectStore("private-keys").getAllKeys(); r.onsuccess = () => { q.result.close(); ok(r.result.filter(k => k === "${trip}" || k === "seat:${trip}" || k === "trip:${trip}")); }; r.onerror = () => { q.result.close(); ok(["?"]); }; }; }), listed: JSON.parse(localStorage.getItem("capsules") ?? "[]").some(t => t.id === "${trip}"), footprint: localStorage.getItem("auto-footprint:${trip}") }))()`;
 const nothing = { keys: [], listed: false, footprint: null };
 const fromPage = async (action: string, body: object, method = "POST") => {
   const first = await sendFromPage(action, body, method).catch(e => { throw new Error(`${method} ${action} ${JSON.stringify(body).slice(0, 200)}: ${(e as Error).message.split("\n")[0]}`); }); if (first.status !== 428) return first;
@@ -2503,7 +2505,7 @@ async function sealed() {
   // cookie the host does not know, answered as one unused for 30 days is) takes the trip off the list and keeps the keys, so the
   // cookie back (as 「パスキーで戻る」 gives one) opens the trip with the key at once.
   await reader.evaluate(`localStorage.setItem("auto-footprint:${capsuleId}", "1")`);
-  assert.deepEqual(await reader.evaluate(storedFor(capsuleId)), { keys: [`seat:${capsuleId}`], listed: true, footprint: "1" });
+  assert.deepEqual(await reader.evaluate(storedFor(capsuleId)), { keys: [`seat:${capsuleId}`, `trip:${capsuleId}`], listed: true, footprint: "1" });
   const readerCookie = ((await reader.cdp("Network.getCookies", { urls: [`${origin}/v1/c/${capsuleId}`] })).cookies as Array<{ name: string; value: string }>).find(c => c.name === `capsule_${capsuleId}`)!;
   const setReaderCookie = (value: string) => reader.cdp("Network.setCookie", { name: readerCookie.name, value, url: `${origin}/v1/c/${capsuleId}`, path: `/v1/c/${capsuleId}`, httpOnly: true, sameSite: "Strict" });
   await setReaderCookie("x".repeat(43)); await reader.cdp("Page.navigate", { url: `${origin}/c/${capsuleId}` }); await reader.until(`document.querySelector("main.empty h1")?.textContent === "しおりを開けませんでした。"`);
@@ -2853,7 +2855,7 @@ async function sealed() {
       // (x) #842: deleting the trip clears it from the owner's browser, and the member's browser that still had a seat opens it
       // to 410 and keeps nothing of it either.
       await member.evaluate(`localStorage.setItem("auto-footprint:${moving.id}", "1")`);
-      assert.deepEqual(await member.evaluate(storedFor(moving.id)), { keys: [`seat:${moving.id}`], listed: true, footprint: "1" });
+      assert.deepEqual(await member.evaluate(storedFor(moving.id)), { keys: [`seat:${moving.id}`, `trip:${moving.id}`], listed: true, footprint: "1" });
       assert.equal((await mover.evaluate(storedFor(moving.id)) as { keys: string[] }).keys.includes(`seat:${moving.id}`), true);
       await mover.reload(); await purgeFrom(mover); movedDone = true;
       assert.deepEqual(await mover.evaluate(storedFor(moving.id)), nothing, "the owner's browser kept the deleted trip's keys or row");
@@ -3276,4 +3278,296 @@ async function board() {
   assert.equal(await owner.evaluate(`(async () => (await (await vfetch("/v1/c/${capsuleId}")).json()).sealed.generation)()`), 2);
   await member.close();
   await closeTrip(true);
+}
+// (#1416) A trip opened once is read out of reach of the host, from the ciphertext this browser kept (src/offline.ts). The network
+// is cut for the page and for its service worker both: cutting the page's alone leaves the worker's requests going.
+async function offline() {
+  const workers = new Map<string, string>();
+  // The sessions of the service workers of the page's browser context (attached once each).
+  const workersOf = async (p: NonNullable<typeof owner>) => {
+    const context = (await send("Target.getTargetInfo", { targetId: p.target })).targetInfo.browserContextId as string;
+    const found = ((await send("Target.getTargets")).targetInfos as Array<{ targetId: string; type: string; url: string; browserContextId: string }>).filter(t => t.type === "service_worker" && t.browserContextId === context && t.url === `${origin}/sw.js`);
+    assert.ok(found.length, "no service worker for the page's context");
+    return Promise.all(found.map(async t => { let session = workers.get(t.targetId); if (!session) { session = (await send("Target.attachToTarget", { targetId: t.targetId, flatten: true })).sessionId as string; workers.set(t.targetId, session); await send("Network.enable", {}, session); } return session; }));
+  };
+  const cut = async (p: NonNullable<typeof owner>, off: boolean) => { for (const session of [p.session, ...await workersOf(p)]) await send("Network.emulateNetworkConditions", { offline: off, latency: 0, downloadThroughput: -1, uploadThroughput: -1 }, session); };
+  // The worker has taken over and holds the page's three files: only then can the page be opened without the host.
+  const shellKept = (p: NonNullable<typeof owner>) => p.until(`(async () => !!navigator.serviceWorker.controller && (await (await caches.open("shell")).keys()).length === 3)()`, 20000);
+  // A page read afresh from `path`, by way of a blank one so that a change of the fragment alone is a load too.
+  const visit = async (p: NonNullable<typeof owner>, path: string, ready: string, ms = 10000) => {
+    await p.cdp("Page.bringToFront"); await p.cdp("Page.navigate", { url: "about:blank" }); await p.until(`location.href === "about:blank"`);
+    await p.cdp("Page.navigate", { url: origin + path }); await p.until(`location.href !== "about:blank" && (${ready})`, ms);
+  };
+  const banner = `!!document.querySelector("[data-offline] strong")`, keptLine = `document.querySelector("[data-offline-kept]")?.textContent ?? null`;
+  const unkept = `document.querySelector("main.empty p")?.textContent === "圏外です。この旅行は、まだこの端末に残っていません。つながる場所で一度開くと、次からは圏外でも読めます。"`;
+  const store = (mode: "readonly" | "readwrite", use: string) => `new Promise((ok, no) => { const q = indexedDB.open("capsule", 1); q.onupgradeneeded = () => q.result.createObjectStore("private-keys"); q.onerror = () => no(q.error); q.onsuccess = () => { const t = q.result.transaction("private-keys", "${mode}"), s = t.objectStore("private-keys"), r = ${use}; t.oncomplete = () => { q.result.close(); ok(r.result ?? null); }; t.onabort = () => no(t.error); }; })`;
+  const read = (key: string) => store("readonly", `s.get(${JSON.stringify(key)})`), keys = store("readonly", "s.getAllKeys()");
+  const write = (key: string, value: unknown) => store("readwrite", `s.put(${JSON.stringify(value)}, ${JSON.stringify(key)})`);
+  const tripRows = async (p: NonNullable<typeof owner>) => (await p.evaluate(keys) as string[]).filter(k => k.startsWith("trip:"));
+  const text = `document.querySelector("#app").textContent`;
+  // Every button and input a page reading the kept copy must not have.
+  const writing = `[...document.querySelectorAll('[data-action="manage"], [data-action="revise"], [data-action="new-item"], [data-action="insert-item"], [data-action="edit-item"], [data-action="new-private-item"], [data-action="insert-private-item"], [data-action="revise-private"], [data-action="remove-private"], [data-action="edit-checklist"], [data-action="edit-budget"], [data-action="notes"], [data-action="promote"], [data-action="rewrite-post"], [data-action="remove-post"], [data-action="key-link"], [data-action="footprint-here"], [data-action="auto-footprint"], [data-action="remove-footprint"], [data-action="passkey-register"], [data-action="signout"], [data-action="install"], [data-drag], [data-upload], #app form, #app textarea, #app input:not(:disabled), #app select:not([data-diary-day])')].map(x => x.dataset.action || x.tagName)`;
+  const tabs = async (p: NonNullable<typeof owner>) => {
+    let all = "";
+    for (const tab of await p.evaluate(`[...document.querySelectorAll('.navigation [data-action="tab"]')].map(b => b.dataset.tab)`) as string[]) {
+      await p.evaluate(`document.querySelector('[data-action="tab"][data-tab="${tab}"]').click()`);
+      assert.deepEqual(await p.evaluate(writing), [], `the kept copy's page ${tab} offers a change`);
+      all += await p.evaluate(text) as string;
+    }
+    await p.evaluate(`document.querySelector('[data-action="tab"][data-tab="days"], [data-action="tab"]').click()`);
+    return all;
+  };
+
+  const marks = { memo: "圏外の確認のメモの目印", mine: "自分だけの圏外の予定の目印", diary: "自分だけの圏外の日記の目印", name: "圏外の名前の目印", author: "圏外の投稿者の目印", post: "圏外の候補の目印" };
+  const published = structuredClone(seed); published.document.notes = marks.memo; Object.assign(published.document.suggestions[0]!, { author: marks.author, body: marks.post });
+  // Unsealed first: a trip whose words the host holds plain is not kept.
+  const { owner } = await openTrip(false, published);
+  await shellKept(owner);
+  assert.deepEqual([await tripRows(owner), await owner.evaluate(keptLine)], [[], null], "a trip not sealed was kept");
+  await sealFromBanner(owner);
+  await owner.until(`!!document.querySelector("[data-offline-kept]")`, 20000);
+  assert.match(await owner.evaluate(keptLine) as string, /^圏外でも読めます（\d+月\d+日 \d\d:\d\d の旅程を残しました）$/);
+
+  // A participant registers a passkey from the foot and reads nothing again: the seat's pair is made anew, and the copy with it.
+  const { page: member, context } = await joinAs("participant");
+  await member.cdp("WebAuthn.enable"); await member.cdp("WebAuthn.addVirtualAuthenticator", { options: { protocol: "ctap2", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, hasPrf: true } });
+  await member.reload(); await member.evaluate(answerYes); await shellKept(member);
+  await member.evaluate(`document.querySelector('footer [data-action="passkey-register"]').click()`); await member.until(`(${message} ?? "").startsWith("パスキーを登録しました")`, 20000);
+  await cut(member, true);
+  await visit(member, `/c/${capsuleId}`, `!!document.querySelector("[data-offline], main.empty")`, 20000);
+  assert.deepEqual(await member.evaluate(`[${banner}, ${text}.includes("一番目の予定")]`), [true, true], "the copy did not open after the seat's pair was made again");
+  await cut(member, false); await visit(member, `/c/${capsuleId}`, drawn, 20000); await member.evaluate(answerYes);
+
+  // A seat that waits for the key reads no trip: nothing of it is kept. The owner's page shows the banner for that seat.
+  const waiting = await joinAs("participant", 390, 844, false);
+  await waiting.page.reload(); await waiting.page.until(`!!document.querySelector('[data-sealed="locked"]')`);
+  assert.deepEqual([await tripRows(waiting.page), await waiting.page.evaluate(keptLine)], [[], null], "a trip this browser could not open was kept");
+  await dispose(waiting.context);
+
+  // A plan and a diary entry of the participant's own, and a name of theirs the owner gives: words to read offline, and to look for.
+  const saveOwn = async (values: Record<string, string>) => {
+    await member.evaluate(`(() => { const f = document.querySelector('#dialog[open] form[data-form="private"]') ?? document.querySelector('.diary form[data-form="private"]'); for (const [k, v] of Object.entries(${JSON.stringify(values)})) f.querySelector('[name=' + k + ']').value = v; document.querySelector("#message").textContent = ""; f.requestSubmit(); return true; })()`);
+    await member.until(`${message} === "保存しました。"`, 20000);
+  };
+  await member.evaluate(`document.querySelector('[data-action="new-private-item"]').click()`); await member.until(`!!document.querySelector('#dialog form[data-form="private"]')`);
+  await saveOwn({ time: "10:00", title: marks.mine, body: "本文" });
+  await tabTo(member, "memories", '.diary form[data-form="private"]'); await saveOwn({ body: marks.diary });
+  await owner.cdp("Page.bringToFront"); await owner.reload(); await owner.evaluate(answerYes);
+  await owner.evaluate(`window.prompt = () => ${JSON.stringify(marks.name)}`); await manageOpen();
+  const seat = await member.evaluate(`(async () => (await (await vfetch("/v1/c/${capsuleId}")).json()).self.id)()`) as string;
+  await owner.evaluate(`document.querySelector('#dialog [data-action="rename-member"][data-id="${seat}"]').click()`);
+  await owner.until(`document.querySelector("#dialog").textContent.includes(${JSON.stringify(marks.name)})`, 20000);
+  await owner.evaluate(`document.querySelector('#dialog [data-action="close"]').click()`);
+
+  // Reached, a page read again asks the host for its files (a deploy shows); what is kept is ciphertext and the three files.
+  await member.cdp("Page.bringToFront");
+  const [worker] = await workersOf(member), fetched = (asked.get(worker!) ?? []).length;
+  await visit(member, `/c/${capsuleId}`, `!!document.querySelector("[data-offline-kept]")`, 20000);
+  assert.ok((asked.get(worker!) ?? []).slice(fetched).includes(`${origin}/app.js`), "app.js was not asked of the host");
+  const kept = await member.evaluate(read(`trip:${capsuleId}`)) as { savedAt: number; view: Record<string, unknown> };
+  assert.equal("assistWrapped" in kept.view, false);
+  const caches = await member.evaluate(`(async () => { const out = []; for (const name of await caches.keys()) { const c = await caches.open(name); for (const r of await c.keys()) out.push([r.url, await (await c.match(r)).text()]); } return out; })()`) as Array<[string, string]>;
+  assert.deepEqual(caches.map(c => c[0]).sort(), [`${origin}/`, `${origin}/app.css`, `${origin}/app.js`]);
+  const held = JSON.stringify(kept) + caches.map(c => c[1]).join("");
+  for (const word of [...Object.values(marks), "一番目の予定", title, "集合は何時？"]) assert.equal(held.includes(word), false, `kept in plain: ${word}`);
+
+  // Out of reach: the trip, the lists, the memo and the participant's own plan and diary, with when they were read.
+  await cut(member, true);
+  await visit(member, `/c/${capsuleId}`, banner, 20000);
+  const readAt = new Date(kept.savedAt);
+  assert.ok((await member.evaluate(`document.querySelector("[data-offline]").textContent`) as string).includes(`${readAt.getMonth() + 1}月${readAt.getDate()}日 ${String(readAt.getHours()).padStart(2, "0")}:${String(readAt.getMinutes()).padStart(2, "0")} に読んだ旅程`));
+  const sentBefore = (changes.get(member.session) ?? []).length;
+  const seen = await tabs(member);
+  for (const word of [marks.memo, marks.mine, marks.diary, marks.author, marks.post, "一番目の予定", "集合場所を決める"]) assert.ok(seen.includes(word), `not read offline: ${word}`);
+  assert.equal(await member.evaluate(keptLine), null);
+  // The last stop: a box put on the page anyway sends nothing and says why.
+  await tabTo(member, "check", "input[data-check]");
+  const item = await member.evaluate(`document.querySelector("input[data-check]").dataset.check`) as string;
+  await member.evaluate(`(() => { document.querySelector("#message").textContent = ""; const box = document.createElement("input"); box.type = "checkbox"; box.dataset.check = "${item}"; document.querySelector(".content").append(box); box.click(); return true; })()`);
+  await member.until(`${message} === "圏外です。つながってから操作してください"`);
+  assert.deepEqual((changes.get(member.session) ?? []).slice(sentBefore), [], "a change was sent from the kept copy");
+
+  // The top page: the trips of this browser, nothing that needs the host, and 「開く」 reads one.
+  await visit(member, "/", `!!document.querySelector(".warning")`, 20000);
+  assert.deepEqual(await member.evaluate(`[document.querySelector(".warning").textContent, !!document.querySelector('form, [data-action="creator-login"]')]`), ["圏外です。この端末に残した旅行は、下から開いて読めます。", false]);
+  await member.evaluate(`document.querySelector('a.button[href="/c/${capsuleId}"]').click()`); await member.until(`${banner} && ${text}.includes("一番目の予定")`, 20000);
+  // A trip never opened here, and a link that carries an invite's key (for the host, not the copy).
+  await visit(member, `/c/${"0".repeat(32)}`, unkept, 20000);
+  await visit(member, `/c/${capsuleId}#k=${"a".repeat(43)}`, `!!document.querySelector("[data-offline], main.empty h1")`, 20000);
+  assert.deepEqual(await member.evaluate(`[!!document.querySelector("[data-offline]"), ${unkept}]`), [false, false], "a link with an invite's key was answered from the kept copy");
+
+  // Back in reach, the next reading of every 20 seconds brings the trip as it is, and what can be done with it.
+  await visit(member, `/c/${capsuleId}`, banner, 20000);
+  assert.equal(await member.evaluate(`!!document.querySelector("#accent")?.getAttribute("href")`), false);
+  await cut(member, false);
+  await member.until(`!document.querySelector("[data-offline]") && !!document.querySelector('[data-action="new-private-item"]')`, 30000);
+  assert.equal(await member.evaluate(`!!document.querySelector('[data-action="signout"]') && document.querySelector("#accent").getAttribute("href").includes("theme.css")`), true);
+
+  // The reading of every 20 seconds that redraws the page keeps the new answer.
+  const revision = async () => ((await member.evaluate(read(`trip:${capsuleId}`)) as { view: { document: { revision: number } } }).view.document.revision);
+  const was = await revision();
+  await owner.cdp("Page.bringToFront"); await owner.reload(); await owner.evaluate(answerYes);
+  assert.equal((await fromPage("document", { type: "notes", body: marks.memo + "（直した）" }, "PATCH")).status, 200);
+  await member.cdp("Page.bringToFront");
+  for (const end = Date.now() + 30000; await revision() === was;) { assert.ok(Date.now() < end, "the redraw by the 20-second reading did not keep the answer"); await sleep(500); }
+
+  // The host's answer is never stood in for: an error of its own, on the trip and on the top page, draws no kept copy.
+  const answer500 = async (p: NonNullable<typeof owner>, urlPattern: string) => {
+    paused.set(p.session, ({ requestId }) => void send("Fetch.fulfillRequest", { requestId, responseCode: 500, responseHeaders: [{ name: "Content-Type", value: "application/json" }], body: Buffer.from(JSON.stringify({ error: "確認用の失敗" })).toString("base64") }, p.session));
+    await p.cdp("Fetch.enable", { patterns: [{ urlPattern }] });
+  };
+  await answer500(member, `${origin}/v1/c/${capsuleId}?*`);
+  await visit(member, `/c/${capsuleId}`, `!!document.querySelector("[data-offline], main.empty h1")`, 20000);
+  assert.deepEqual([await member.evaluate(`!!document.querySelector("[data-offline]")`), await tripRows(member)], [false, [`trip:${capsuleId}`]]);
+  await member.cdp("Fetch.disable"); await answer500(member, `${origin}/v1/account`);
+  await member.cdp("Page.navigate", { url: `${origin}/` }); await member.until(`location.pathname === "/" && !!document.querySelector("#app main")`, 20000); await sleep(500);
+  assert.equal(await member.evaluate(`document.querySelector("#app").textContent.includes("圏外です")`), false);
+  await member.cdp("Fetch.disable"); paused.delete(member.session);
+
+  // The owner's page, with a footprint and (a host with photos) a photo to remove: none of that is offered offline. The copy is
+  // made to ask whether to replace the key and to be a generation behind what this browser took: neither is acted on.
+  await owner.cdp("Page.bringToFront"); await locate(owner, "granted"); await owner.reload(); await owner.evaluate(answerYes);
+  await footprintsTab(owner); await stepHere(owner, 1);
+  const photos = await owner.evaluate(`(async () => (await (await vfetch("/v1/c/${capsuleId}")).json()).photos)()`) as boolean;
+  if (photos) {
+    await tabTo(owner, "photos", 'input[data-upload="photos"]');
+    await owner.evaluate(`(async () => { const c = document.createElement("canvas"); c.width = 64; c.height = 64; c.getContext("2d").fillRect(0, 0, 32, 32); const blob = await new Promise(r => c.toBlob(r, "image/jpeg", 0.9)); const dt = new DataTransfer(); dt.items.add(new File([blob], "a.jpg", { type: "image/jpeg" })); const i = document.querySelector('input[data-upload="photos"]'); i.files = dt.files; i.dispatchEvent(new Event("change", { bubbles: true })); return true; })()`);
+    await owner.until(`!!document.querySelector("[data-action='photo-open']")`, 20000);
+  }
+  await visit(owner, `/c/${capsuleId}`, `!!document.querySelector("[data-offline-kept]")`, 20000);
+  const copy = await owner.evaluate(read(`trip:${capsuleId}`)) as { savedAt: number; view: Record<string, unknown> };
+  const pair = `new Promise((ok, no) => { const q = indexedDB.open("capsule", 1); q.onsuccess = () => { const t = q.result.transaction("private-keys", "readwrite"), s = t.objectStore("private-keys"), r = s.get("seat:${capsuleId}"); let was; r.onsuccess = () => { was = r.result.generation; if (GENERATION) s.put({ ...r.result, generation: GENERATION }, "seat:${capsuleId}"); }; t.oncomplete = () => { q.result.close(); ok(was); }; t.onabort = () => no(t.error); }; })`;
+  // The pair holds keys that cannot be written out: the record is changed where it is.
+  const generation = (to: number) => owner.evaluate(pair.replaceAll("GENERATION", String(to))) as Promise<number>;
+  await owner.evaluate(write(`trip:${capsuleId}`, { ...copy, view: { ...copy.view, rekey: "ask" } }));
+  assert.equal(await generation(2), 1);
+  await cut(owner, true);
+  const before = owner.requests().length;
+  await visit(owner, `/c/${capsuleId}`, banner, 20000);
+  await sleep(500);
+  assert.deepEqual(await owner.evaluate(`[document.querySelector("#dialog").open, !!document.querySelector('[data-action="manage"]')]`), [false, false]);
+  await tabs(owner);
+  await footprintsTab(owner); assert.equal(await owner.evaluate(`document.querySelectorAll("[data-footprint]").length`), 1);
+  if (photos) {
+    await tabTo(owner, "photos", "[data-action='photo-open']");
+    await owner.evaluate(`document.querySelector("[data-action='photo-open']").click()`); await owner.until(`!!document.querySelector("#dialog .photo-view")`);
+    assert.equal(await owner.evaluate(`!!document.querySelector('#dialog [data-action="photo-remove"], #dialog form')`), false);
+    await owner.evaluate(`document.querySelector('#dialog [data-action="close"]').click()`);
+  } else console.log("offline: the photo scene was skipped (the host has no photos; CAPSULE_PHOTOS=1)");
+  assert.deepEqual(owner.requests().slice(before).filter(u => u.includes("/grants")), [], "the kept copy's page went on to seal the names");
+  assert.equal(await generation(0), 2, "the kept copy set the seat's record back to an older generation");
+  await generation(1);
+  await cut(owner, false);
+  await owner.until(`!document.querySelector("[data-offline]") && !!document.querySelector('[data-action="manage"]')`, 30000);
+  await owner.evaluate(`document.querySelector("#dialog [data-action='close']")?.click()`);
+
+  // A host that does not answer: the copy is shown after 10 seconds, and not before.
+  await member.cdp("Page.bringToFront"); await member.cdp("Fetch.enable", { patterns: [{ urlPattern: `${origin}/v1/c/${capsuleId}?*` }] });
+  const stalled = Date.now();
+  await visit(member, `/c/${capsuleId}`, banner, 20000);
+  assert.ok(Date.now() - stalled >= 10000, "the copy was shown before 10 seconds");
+  await member.cdp("Fetch.disable");
+
+  // A browser slower to read its store than the host is to be found out of reach: the failure is not left uncaught meanwhile.
+  const slow = (await member.cdp("Page.addScriptToEvaluateOnNewDocument", { source: `const open = IDBFactory.prototype.open; IDBFactory.prototype.open = function (...args) { const late = {}; setTimeout(() => { const q = open.apply(this, args); for (const on of ["onupgradeneeded", "onsuccess", "onerror"]) q[on] = event => { late.result = q.readyState === "done" && !q.error ? q.result : undefined; late.error = q.error; late[on]?.(event); }; }, 300); return late; };` })).identifier as string;
+  await cut(member, true); await member.evaluate(`sessionStorage.removeItem("diagnostics")`);
+  await visit(member, `/c/${capsuleId}`, banner, 20000);
+  assert.equal((await keptCodes(member)).includes("uncaught-rejection"), false, "the host out of reach was noted as an uncaught failure");
+  await cut(member, false); await member.cdp("Page.removeScriptToEvaluateOnNewDocument", { identifier: slow });
+
+  // The seat's keys held by the page alone: the trip opens here but would not offline, so no copy is kept and the page does not say so.
+  const redrawn = async () => { await member.evaluate(`(() => { document.querySelector("footer").dataset.before = ""; document.querySelector('[data-action="reload"]').click(); return true; })()`); await member.until(`!!document.querySelector("footer:not([data-before])") && (${drawn})`, 20000); };
+  await visit(member, `/c/${capsuleId}`, `!!document.querySelector("[data-offline-kept]")`, 20000);
+  await member.evaluate(`(async () => { window.pair = await ${read(`seat:${capsuleId}`)}; await ${store("readwrite", `s.delete("seat:${capsuleId}")`)}; return true; })()`);
+  await redrawn();
+  assert.deepEqual([await member.evaluate(keptLine), await tripRows(member)], [null, []], "a copy was kept without the seat's keys to open it");
+  await member.evaluate(`(async () => { await ${store("readwrite", `s.put(window.pair, "seat:${capsuleId}")`)}; return true; })()`);
+  await redrawn(); assert.deepEqual(await tripRows(member), [`trip:${capsuleId}`]);
+
+  // A copy that cannot be written: the page does not say the trip can be read offline. The write is given up after it was taken.
+  const failing = (await member.cdp("Page.addScriptToEvaluateOnNewDocument", { source: `const put = IDBObjectStore.prototype.put; IDBObjectStore.prototype.put = function (value, key) { const request = put.call(this, value, key); if (String(key).startsWith("trip:")) { const t = this.transaction; request.addEventListener("success", () => { window.gaveUp = true; t.abort(); }); } return request; };` })).identifier as string;
+  await visit(member, `/c/${capsuleId}`, `window.gaveUp === true && (${drawn})`, 20000);
+  await member.until(`!!navigator.serviceWorker.controller`); await sleep(500);
+  assert.equal(await member.evaluate(keptLine), null, "the page says a copy it could not write can be read offline");
+  await member.cdp("Page.removeScriptToEvaluateOnNewDocument", { identifier: failing });
+  // Nor while no service worker is ready to open the page without the host.
+  const unready = (await member.cdp("Page.addScriptToEvaluateOnNewDocument", { source: `Object.defineProperty(ServiceWorkerContainer.prototype, "ready", { get: () => new Promise(() => {}) });` })).identifier as string;
+  await visit(member, `/c/${capsuleId}`, drawn, 20000); await sleep(1000);
+  assert.equal(await member.evaluate(keptLine), null, "the page says so with no service worker ready");
+  await member.cdp("Page.removeScriptToEvaluateOnNewDocument", { identifier: unready });
+
+  // Past its time: not opened, and gone, on opening the trip and on opening the top page (a trip it no longer lists too).
+  await visit(member, `/c/${capsuleId}`, `!!document.querySelector("[data-offline-kept]")`, 20000);
+  const now = await member.evaluate(read(`trip:${capsuleId}`)) as { savedAt: number; view: unknown };
+  const old = { ...now, savedAt: now.savedAt - 31 * 86400000 };
+  await cut(member, true);
+  await member.evaluate(write(`trip:${capsuleId}`, old)); await visit(member, `/c/${capsuleId}`, unkept, 20000);
+  assert.deepEqual(await tripRows(member), []);
+  await member.evaluate(write(`trip:${capsuleId}`, old)); await member.evaluate(write(`trip:${"f".repeat(32)}`, old));
+  await visit(member, "/", `!!document.querySelector(".warning")`, 20000);
+  assert.deepEqual(await tripRows(member), []);
+  await cut(member, false);
+
+  // Signing out takes the copy along.
+  const other = await joinAs("participant");
+  await shellKept(other.page); await other.page.reload(); await other.page.until(`!!document.querySelector("[data-offline-kept]")`, 20000); await other.page.evaluate(answerYes);
+  // First, its pair made again with the reading after it lost: the copy of the pair before goes, and the page no longer says so.
+  await other.page.cdp("WebAuthn.enable"); await other.page.cdp("WebAuthn.addVirtualAuthenticator", { options: { protocol: "ctap2", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, hasPrf: true } });
+  let remade = false;
+  paused.set(other.page.session, ({ requestId, request }) => {
+    const path = new URL(request.url).pathname; if (path === `/v1/c/${capsuleId}/keys` && request.method === "PATCH") remade = true;
+    void (remade && path === `/v1/c/${capsuleId}` ? other.page.cdp("Fetch.failRequest", { requestId, errorReason: "Failed" }) : other.page.cdp("Fetch.continueRequest", { requestId }));
+  });
+  await other.page.cdp("Fetch.enable", { patterns: [{ urlPattern: `${origin}/v1/c/${capsuleId}*` }] });
+  await other.page.evaluate(`document.querySelector('footer [data-action="passkey-register"]').click()`); await other.page.until(`(${message} ?? "").startsWith("パスキーを登録しました")`, 20000);
+  assert.ok(remade); assert.deepEqual([await other.page.evaluate(keptLine), await tripRows(other.page)], [null, []], "the copy of the pair before was left");
+  await other.page.cdp("Fetch.disable"); paused.delete(other.page.session);
+  await other.page.reload(); await other.page.until(`!!document.querySelector("[data-offline-kept]")`, 20000); await other.page.evaluate(answerYes);
+  await other.page.evaluate(`document.querySelector('[data-action="signout"]').click()`); await other.page.until(`location.pathname === "/" && !!document.querySelector("main .content")`, 20000);
+  assert.deepEqual(await tripRows(other.page), []);
+  await cut(other.page, true); await visit(other.page, `/c/${capsuleId}`, unkept, 20000);
+
+  // A seat revoked while its page is out of reach, and one whose page is opened after it: the host's word lets the copy go,
+  // and it is not drawn in its place.
+  const revoked = async () => {
+    const m = await joinAs("participant"); await shellKept(m.page); await m.page.reload(); await m.page.until(`!!document.querySelector("[data-offline-kept]")`, 20000);
+    return { ...m, seat: await m.page.evaluate(`(async () => (await (await vfetch("/v1/c/${capsuleId}")).json()).self.id)()`) as string };
+  };
+  const away = await revoked(), later = await revoked();
+  await cut(away.page, true); await visit(away.page, `/c/${capsuleId}`, banner, 20000);
+  await owner.cdp("Page.bringToFront");
+  for (const m of [away, later]) assert.equal((await fromPage("revoke", { member: m.seat, confirm: true })).status, 200);
+  await visit(later.page, `/c/${capsuleId}`, `!!document.querySelector("[data-offline], main.empty h1")`, 20000);
+  assert.deepEqual([await later.page.evaluate(`!!document.querySelector("[data-offline]")`), await tripRows(later.page)], [false, []], "a revoked seat was shown its kept copy");
+  await away.page.cdp("Page.bringToFront"); await cut(away.page, false);
+  await away.page.until(`!!document.querySelector("main.empty h1") && !document.querySelector("[data-offline]")`, 40000);
+  assert.deepEqual(await tripRows(away.page), []);
+  await dispose(away.context); await dispose(later.context);
+
+  // A seat revoked: the next reading takes the copy along, and it is not read offline.
+  await visit(member, `/c/${capsuleId}`, `!!document.querySelector("[data-offline-kept]")`, 20000);
+  assert.deepEqual(await tripRows(member), [`trip:${capsuleId}`]);
+  assert.equal((await fromPage("revoke", { member: seat, confirm: true })).status, 200);
+  await member.cdp("Page.bringToFront"); await member.evaluate(`document.querySelector('[data-action="reload"]').click()`);
+  await member.until(`${message}.includes("失効")`, 20000);
+  assert.deepEqual(await tripRows(member), [], "the revoked seat's copy was kept");
+  await cut(member, true); await visit(member, `/c/${capsuleId}`, unkept, 20000);
+  await dispose(context); await dispose(other.context);
+
+  // The trip deleted from the screen: the owner's copy goes too.
+  await owner.cdp("Page.bringToFront"); await nextMinute(); await owner.reload(); await owner.evaluate(answerYes);
+  await owner.until(`!!document.querySelector("[data-offline-kept]")`, 20000);
+  await closeTrip(true);
+  assert.deepEqual(await tripRows(owner), []);
+
+  // A shared board is read offline the same.
+  const board = testBoard(); board.spec.title = title; board.spec.lifecycle.purgeAt = new Date(await hostNow() + 30 * 86400000).toISOString();
+  const second = await openTrip(true, board);
+  await shellKept(second.owner); await second.owner.until(`!!document.querySelector("[data-offline-kept]")`, 20000);
+  await cut(second.owner, true); await visit(second.owner, `/c/${capsuleId}`, banner, 20000);
+  await tabTo(second.owner, "who", ".checks");
+  assert.deepEqual(await second.owner.evaluate(`[document.querySelector(".hero h1").textContent, ${text}.includes("Aさん"), ${writing}]`), [title, true, []]);
+  await cut(second.owner, false);
+  await second.owner.until(`!document.querySelector("[data-offline]")`, 30000);
+  console.log("Offline verification passed: an unsealed trip not kept, the kept line, a passkey's new pair kept, no plain word in IndexedDB or Cache Storage (three files alone), app.js asked of the host when reached, the trip, own plan and diary read offline with their time, nothing to change and nothing sent, the top page and 「開く」, the unkept and invite-link pages, back to the trip within 30 s, no rekey question, names or generation touched offline, 10 s of silence, a failed write, 30 days, sign-out, revocation, deletion and a shared board.");
 }
